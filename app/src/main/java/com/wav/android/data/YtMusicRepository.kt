@@ -24,6 +24,17 @@ object YtMusicRepository {
         .followRedirects(true)
         .build()
 
+    private val probeClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var cachedVisitorData: String = ""
+
+    @Volatile
+    var lastResolveDebug: String = ""
+
     private const val WEB_REMIX_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -33,7 +44,37 @@ object YtMusicRepository {
             put("clientVersion", "1.20250101.01.00")
             put("hl", "en")
             put("gl", "IN")
+            if (cachedVisitorData.isNotBlank()) {
+                put("visitorData", cachedVisitorData)
+            }
         })
+    }
+
+    private fun captureVisitorData(root: JSONObject?) {
+        val vd = root?.optJSONObject("responseContext")?.optString("visitorData", "").orEmpty()
+        if (vd.isNotBlank()) {
+            cachedVisitorData = vd
+        }
+    }
+
+    private fun ensureVisitorData(): String {
+        if (cachedVisitorData.isNotBlank()) return cachedVisitorData
+        val body = JSONObject().apply {
+            put("context", webRemixContext())
+        }
+        val resp = postJson(
+            url = "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            body = body,
+            userAgent = WEB_REMIX_UA,
+            extraHeaders = mapOf(
+                "Origin" to "https://music.youtube.com",
+                "Referer" to "https://music.youtube.com/",
+                "X-YouTube-Client-Name" to "67",
+                "X-YouTube-Client-Version" to "1.20250101.01.00"
+            )
+        )
+        captureVisitorData(resp)
+        return cachedVisitorData
     }
 
     suspend fun getHomeShelves(): List<HomeShelf> = coroutineScope {
@@ -58,7 +99,6 @@ object YtMusicRepository {
         val body = JSONObject().apply {
             put("context", webRemixContext())
             put("query", trimmed)
-            // Songs filter on YouTube Music
             put("params", "EgWKAQIIAWoMEAMQBBAJEA4QChAF")
         }
 
@@ -74,6 +114,7 @@ object YtMusicRepository {
             )
         ) ?: return@withContext emptyList()
 
+        captureVisitorData(root)
         val found = mutableListOf<Track>()
         val seen = HashSet<String>()
         collectResponsiveItems(root, found, seen, limit)
@@ -100,27 +141,44 @@ object YtMusicRepository {
             )
         ) ?: return@withContext emptyList()
 
+        captureVisitorData(root)
         val found = mutableListOf<Track>()
         val seen = HashSet<String>().apply { add(videoId) }
         collectPlaylistPanelItems(root, found, seen, limit)
         found
     }
 
+    private data class CandidateStream(
+        val url: String,
+        val durationMs: Long,
+        val isHls: Boolean,
+        val tag: String
+    )
+
     suspend fun resolveAudioStream(videoId: String): StreamResult? = withContext(Dispatchers.IO) {
+        val visitorData = ensureVisitorData()
+        val debugTrail = mutableListOf<String>()
+
         data class ClientProfile(
+            val label: String,
+            val endpoint: String,
             val name: String,
             val version: String,
             val clientId: String,
             val ua: String,
-            val extraClient: Map<String, Any>
+            val preferHls: Boolean = false,
+            val embedUrl: String? = null,
+            val extraClient: Map<String, Any> = emptyMap()
         )
 
         val profiles = listOf(
             ClientProfile(
+                label = "VR61",
+                endpoint = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
                 name = "ANDROID_VR",
-                version = "1.60.19",
+                version = "1.61.48",
                 clientId = "28",
-                ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
                 extraClient = mapOf(
                     "deviceMake" to "Oculus",
                     "deviceModel" to "Quest 3",
@@ -130,10 +188,13 @@ object YtMusicRepository {
                 )
             ),
             ClientProfile(
+                label = "IOS",
+                endpoint = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
                 name = "IOS",
                 version = "20.10.4",
                 clientId = "5",
                 ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                preferHls = true,
                 extraClient = mapOf(
                     "deviceMake" to "Apple",
                     "deviceModel" to "iPhone16,2",
@@ -142,14 +203,43 @@ object YtMusicRepository {
                 )
             ),
             ClientProfile(
-                name = "ANDROID_TESTSUITE",
-                version = "1.9",
-                clientId = "30",
-                ua = "com.google.android.youtube/1.9 (Linux; U; Android 11) gzip",
+                label = "VR43",
+                endpoint = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+                name = "ANDROID_VR",
+                version = "1.43.32",
+                clientId = "28",
+                ua = "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; Quest 2) gzip",
+                extraClient = mapOf(
+                    "deviceMake" to "Oculus",
+                    "deviceModel" to "Quest 2",
+                    "osName" to "Android",
+                    "osVersion" to "12",
+                    "androidSdkVersion" to 32
+                )
+            ),
+            ClientProfile(
+                label = "TVE",
+                endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                version = "2.0",
+                clientId = "85",
+                ua = WEB_REMIX_UA,
+                embedUrl = "https://www.youtube.com/",
+                extraClient = mapOf(
+                    "clientScreen" to "EMBED"
+                )
+            ),
+            ClientProfile(
+                label = "AMUSIC",
+                endpoint = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+                name = "ANDROID_MUSIC",
+                version = "7.27.52",
+                clientId = "21",
+                ua = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14; Pixel 8) gzip",
                 extraClient = mapOf(
                     "osName" to "Android",
-                    "osVersion" to "11",
-                    "androidSdkVersion" to 30
+                    "osVersion" to "14",
+                    "androidSdkVersion" to 34
                 )
             )
         )
@@ -160,71 +250,161 @@ object YtMusicRepository {
                 put("clientVersion", p.version)
                 put("hl", "en")
                 put("gl", "IN")
+                if (visitorData.isNotBlank()) put("visitorData", visitorData)
                 p.extraClient.forEach { (k, v) -> put(k, v) }
+            }
+            val ctxObj = JSONObject().apply {
+                put("client", clientObj)
+                if (p.embedUrl != null) {
+                    put("thirdParty", JSONObject().apply { put("embedUrl", p.embedUrl) })
+                }
             }
             val body = JSONObject().apply {
                 put("videoId", videoId)
                 put("contentCheckOk", true)
                 put("racyCheckOk", true)
-                put("context", JSONObject().apply { put("client", clientObj) })
+                put("context", ctxObj)
+            }
+
+            val headers = mutableMapOf(
+                "X-YouTube-Client-Name" to p.clientId,
+                "X-YouTube-Client-Version" to p.version
+            )
+            if (visitorData.isNotBlank()) {
+                headers["X-Goog-Visitor-Id"] = visitorData
             }
 
             val root = postJson(
-                url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+                url = p.endpoint,
                 body = body,
                 userAgent = p.ua,
-                extraHeaders = mapOf(
-                    "X-YouTube-Client-Name" to p.clientId,
-                    "X-YouTube-Client-Version" to p.version
-                )
-            ) ?: continue
-
-            val streamingData = root.optJSONObject("streamingData") ?: continue
-            val adaptive = streamingData.optJSONArray("adaptiveFormats")
-            val formats = streamingData.optJSONArray("formats")
-
-            val bestAudio = pickBestAudioFormat(adaptive) ?: pickBestAudioFormat(formats)
-            if (bestAudio != null) {
-                val durMs = bestAudio.second.takeIf { it > 0L }
-                    ?: (root.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L)
-                return@withContext StreamResult(
-                    url = bestAudio.first,
-                    userAgent = p.ua,
-                    durationMs = durMs
-                )
+                extraHeaders = headers
+            )
+            if (root == null) {
+                debugTrail.add("${p.label}:NET")
+                continue
             }
+            captureVisitorData(root)
+
+            val playStatus = root.optJSONObject("playabilityStatus")?.optString("status", "")
+            val streamingData = root.optJSONObject("streamingData")
+            if (streamingData == null) {
+                debugTrail.add("${p.label}:${playStatus.orEmpty().ifBlank { "NODATA" }}")
+                continue
+            }
+
+            val videoDurMs = root.optJSONObject("videoDetails")
+                ?.optString("lengthSeconds")
+                ?.toLongOrNull()
+                ?.times(1000L) ?: 0L
+
+            val candidates = collectCandidates(streamingData, videoDurMs, p.preferHls)
+            if (candidates.isEmpty()) {
+                debugTrail.add("${p.label}:CIPHER")
+                continue
+            }
+
+            var lastCode = 0
+            for (cand in candidates.take(4)) {
+                val code = probeStreamUrl(cand.url, p.ua, cand.isHls)
+                if (code == 200 || code == 206) {
+                    lastResolveDebug = "${p.label}/${cand.tag}:OK"
+                    return@withContext StreamResult(
+                        url = cand.url,
+                        userAgent = p.ua,
+                        durationMs = cand.durationMs.takeIf { it > 0L } ?: videoDurMs,
+                        isHls = cand.isHls,
+                        sourceClient = "${p.label}/${cand.tag}"
+                    )
+                }
+                lastCode = code
+            }
+            debugTrail.add("${p.label}:$lastCode")
         }
+
+        lastResolveDebug = debugTrail.joinToString(" · ")
         null
     }
 
-    private fun pickBestAudioFormat(arr: JSONArray?): Pair<String, Long>? {
-        if (arr == null) return null
-        var bestUrl: String? = null
-        var bestScore = -1
-        var bestDur = 0L
+    private fun collectCandidates(
+        streamingData: JSONObject,
+        fallbackDurMs: Long,
+        preferHls: Boolean
+    ): List<CandidateStream> {
+        val hlsUrl = streamingData.optString("hlsManifestUrl", "").trim()
+        val directAudio = mutableListOf<Pair<Int, CandidateStream>>()
+        val muxed = mutableListOf<Pair<Int, CandidateStream>>()
 
-        for (i in 0 until arr.length()) {
-            val f = arr.optJSONObject(i) ?: continue
-            val url = f.optString("url", "")
-            if (url.isBlank()) continue
-            val mime = f.optString("mimeType", "")
-            val isAudioOnly = mime.startsWith("audio/")
-            val bitrate = f.optInt("bitrate", 0)
-            val isOpus = mime.contains("opus", ignoreCase = true)
-            val isMp4Audio = mime.contains("audio/mp4", ignoreCase = true)
+        fun parseArr(arr: JSONArray?, isAdaptive: Boolean) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val f = arr.optJSONObject(i) ?: continue
+                val url = f.optString("url", "").trim()
+                if (url.isBlank()) continue
+                val mime = f.optString("mimeType", "")
+                val itag = f.optInt("itag", 0)
+                val bitrate = f.optInt("bitrate", 0)
+                val dur = f.optString("approxDurationMs", "0").toLongOrNull() ?: fallbackDurMs
 
-            // Prefer audio-only Opus / M4A streams with highest bitrate
-            val score = (if (isAudioOnly) 1_000_000 else 0) +
-                (if (isOpus) 200_000 else if (isMp4Audio) 150_000 else 0) +
-                bitrate
-
-            if (score > bestScore) {
-                bestScore = score
-                bestUrl = url
-                bestDur = f.optString("approxDurationMs", "0").toLongOrNull() ?: 0L
+                if (mime.startsWith("audio/")) {
+                    // Prefer M4A (itag 140) and Opus (itag 251) — most universally playable on Android ExoPlayer
+                    val base = when {
+                        itag == 140 -> 3_000_000
+                        mime.contains("audio/mp4", true) -> 2_500_000
+                        itag == 251 -> 2_200_000
+                        mime.contains("opus", true) -> 2_000_000
+                        else -> 1_000_000
+                    }
+                    directAudio.add((base + bitrate) to CandidateStream(url, dur, false, "a$itag"))
+                } else if (!isAdaptive) {
+                    muxed.add(bitrate to CandidateStream(url, dur, false, "m$itag"))
+                }
             }
         }
-        return bestUrl?.let { it to bestDur }
+
+        parseArr(streamingData.optJSONArray("adaptiveFormats"), isAdaptive = true)
+        parseArr(streamingData.optJSONArray("formats"), isAdaptive = false)
+
+        val orderedAudio = directAudio.sortedByDescending { it.first }.map { it.second }
+        val orderedMuxed = muxed.sortedByDescending { it.first }.map { it.second }
+
+        val out = mutableListOf<CandidateStream>()
+        val seen = HashSet<String>()
+        fun addUnique(c: CandidateStream) {
+            if (seen.add(c.url)) out.add(c)
+        }
+
+        if (preferHls && hlsUrl.isNotBlank()) {
+            addUnique(CandidateStream(hlsUrl, fallbackDurMs, true, "HLS"))
+        }
+        orderedAudio.take(2).forEach(::addUnique)
+        if (!preferHls && hlsUrl.isNotBlank()) {
+            addUnique(CandidateStream(hlsUrl, fallbackDurMs, true, "HLS"))
+        }
+        orderedMuxed.take(1).forEach(::addUnique)
+        return out
+    }
+
+    private fun probeStreamUrl(url: String, userAgent: String, isHls: Boolean): Int {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Accept", "*/*")
+        if (!isHls) {
+            builder.header("Range", "bytes=0-1023")
+        }
+        return runCatching {
+            probeClient.newCall(builder.build()).execute().use { resp ->
+                val code = resp.code
+                if (code != 200 && code != 206) return@use code
+                if (isHls) {
+                    val body = resp.body?.string().orEmpty()
+                    if (body.contains("#EXTM3U")) 200 else 422
+                } else {
+                    code
+                }
+            }
+        }.getOrDefault(-1)
     }
 
     suspend fun fetchLyrics(title: String, artist: String): ParsedLyrics? = withContext(Dispatchers.IO) {
@@ -233,7 +413,7 @@ object YtMusicRepository {
         val q = URLEncoder.encode("$cleanTitle $cleanArtist".trim(), "UTF-8")
         val req = Request.Builder()
             .url("https://lrclib.net/api/search?q=$q")
-            .header("User-Agent", "WavAndroid/0.1.0")
+            .header("User-Agent", "WavAndroid/0.1.1")
             .get()
             .build()
 
@@ -244,7 +424,6 @@ object YtMusicRepository {
                 val arr = JSONArray(raw)
                 if (arr.length() == 0) return@use null
 
-                // Prefer first synced match, fallback to first plain lyrics match
                 var plainFallback: String? = null
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue

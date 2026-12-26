@@ -9,8 +9,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.palette.graphics.Palette
@@ -78,11 +80,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var loadTrackJob: Job? = null
     private var searchJob: Job? = null
     private var bannerJob: Job? = null
+    private var consecutiveErrors = 0
     private val streamCache = ConcurrentHashMap<String, Pair<StreamResult, Long>>()
     private val imageLoader = ImageLoader(application)
 
     init {
-        PlaybackBridge.onNextRequested = { viewModelScope.launch { playNext() } }
+        PlaybackBridge.onNextRequested = { viewModelScope.launch { playNext(manual = true) } }
         PlaybackBridge.onPrevRequested = { viewModelScope.launch { playPrevious() } }
         connectMediaController()
         loadHome()
@@ -100,17 +103,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             controller = ctrl
             ctrl.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (isPlaying) consecutiveErrors = 0
                     _uiState.update { it.copy(isPlaying = isPlaying) }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     when (playbackState) {
                         Player.STATE_BUFFERING -> _uiState.update { it.copy(isBuffering = true) }
-                        Player.STATE_READY -> _uiState.update {
-                            it.copy(
-                                isBuffering = false,
-                                durationMs = ctrl.duration.coerceAtLeast(0L)
-                            )
+                        Player.STATE_READY -> {
+                            consecutiveErrors = 0
+                            _uiState.update {
+                                it.copy(
+                                    isBuffering = false,
+                                    durationMs = ctrl.duration.coerceAtLeast(0L)
+                                )
+                            }
                         }
                         Player.STATE_ENDED -> {
                             _uiState.update { it.copy(isBuffering = false) }
@@ -121,11 +128,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    _uiState.value.currentTrack?.id?.let { streamCache.remove(it) }
+                    consecutiveErrors += 1
                     _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
-                    showBanner("Stream unavailable — trying next track...")
-                    viewModelScope.launch {
-                        delay(900)
-                        playNext()
+
+                    val cause = error.cause
+                    val codeLabel = if (cause is HttpDataSource.InvalidResponseCodeException) {
+                        "HTTP ${cause.responseCode}"
+                    } else {
+                        error.errorCodeName
+                    }
+
+                    if (consecutiveErrors >= 3) {
+                        showBanner("Playback failed ($codeLabel) — tap Play to retry")
+                    } else {
+                        showBanner("Stream error ($codeLabel) — trying next...")
+                        viewModelScope.launch {
+                            delay(900)
+                            playNext(manual = false)
+                        }
                     }
                 }
             })
@@ -142,7 +163,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val dur = ctrl.duration.coerceAtLeast(0L)
                     _uiState.update { it.copy(positionMs = pos, durationMs = if (dur > 0) dur else it.durationMs) }
 
-                    // Silently pre-resolve next track ~12s before end for near-instant gapless jump
                     if (dur > 20_000L && dur - pos in 1_000L..12_000L) {
                         val state = _uiState.value
                         val curId = state.currentTrack?.id
@@ -207,6 +227,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playTrackWithRadio(track: Track) {
+        consecutiveErrors = 0
         _uiState.update {
             it.copy(
                 queue = listOf(track),
@@ -232,6 +253,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun playFromList(tracks: List<Track>, index: Int) {
         val target = tracks.getOrNull(index) ?: return
+        consecutiveErrors = 0
         _uiState.update {
             it.copy(
                 queue = tracks,
@@ -244,6 +266,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun jumpToQueueIndex(index: Int) {
         val target = _uiState.value.queue.getOrNull(index) ?: return
+        consecutiveErrors = 0
         _uiState.update { it.copy(currentIndex = index) }
         startTrackAtIndex(index, target)
     }
@@ -264,7 +287,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        // Load synced lyrics in parallel
         viewModelScope.launch {
             val lyr = YtMusicRepository.fetchLyrics(track.title, track.artist)
             if (_uiState.value.currentTrack?.id == track.id) {
@@ -275,15 +297,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         loadTrackJob = viewModelScope.launch {
             val stream = getOrResolveStream(track.id)
             if (stream == null) {
+                consecutiveErrors += 1
                 _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
-                showBanner("Could not load stream for ${track.title}")
+                val dbg = YtMusicRepository.lastResolveDebug.ifBlank { "blocked" }
+                showBanner("Stream unavailable ($dbg)")
+                if (consecutiveErrors < 2 && _uiState.value.queue.size > 1) {
+                    delay(1000)
+                    playNext(manual = false)
+                }
                 return@launch
             }
 
             PlaybackBridge.currentUserAgent = stream.userAgent
             val ctrl = controller
             if (ctrl == null) {
-                showBanner("Audio service starting — tap again")
+                showBanner("Audio service starting — tap Play")
                 _uiState.update { it.copy(isBuffering = false) }
                 return@launch
             }
@@ -299,13 +327,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 .build()
 
-            val mediaItem = MediaItem.Builder()
+            val mediaItemBuilder = MediaItem.Builder()
                 .setMediaId(track.id)
                 .setUri(stream.url)
                 .setMediaMetadata(metadata)
-                .build()
 
-            ctrl.setMediaItem(mediaItem)
+            if (stream.isHls) {
+                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            }
+
+            ctrl.setMediaItem(mediaItemBuilder.build())
             ctrl.prepare()
             ctrl.play()
             if (stream.durationMs > 0L) {
@@ -329,7 +360,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePlayPause() {
         val ctrl = controller ?: return
-        if (ctrl.isPlaying) ctrl.pause() else ctrl.play()
+        val state = _uiState.value
+        val cur = state.currentTrack
+        if (ctrl.isPlaying) {
+            ctrl.pause()
+        } else if (cur != null && (ctrl.playbackState == Player.STATE_IDLE || ctrl.mediaItemCount == 0)) {
+            consecutiveErrors = 0
+            streamCache.remove(cur.id)
+            startTrackAtIndex(state.currentIndex, cur)
+        } else {
+            ctrl.play()
+        }
     }
 
     fun seekTo(ms: Long) {
@@ -345,14 +386,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(repeatMode = (it.repeatMode + 1) % 3) }
     }
 
-    fun playNext() {
+    fun playNext(manual: Boolean = true) {
+        if (manual) consecutiveErrors = 0
         val state = _uiState.value
-        val nextIdx = resolveNextIndex(state, manual = true)
+        val nextIdx = resolveNextIndex(state, manual = manual)
         val nextTrack = state.queue.getOrNull(nextIdx) ?: return
         startTrackAtIndex(nextIdx, nextTrack)
     }
 
     fun playPrevious() {
+        consecutiveErrors = 0
         val state = _uiState.value
         if (state.positionMs > 4_000L) {
             seekTo(0L)
@@ -429,7 +472,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         bannerJob?.cancel()
         _uiState.update { it.copy(statusBanner = msg) }
         bannerJob = viewModelScope.launch {
-            delay(2800)
+            delay(3600)
             _uiState.update { it.copy(statusBanner = null) }
         }
     }

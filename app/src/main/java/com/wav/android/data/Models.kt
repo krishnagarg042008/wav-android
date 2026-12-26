@@ -17,7 +17,9 @@ data class HomeShelf(
 data class StreamResult(
     val url: String,
     val userAgent: String,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val isHls: Boolean = false,
+    val sourceClient: String = ""
 )
 
 data class LyricLine(
