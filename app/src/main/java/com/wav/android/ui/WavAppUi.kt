@@ -226,9 +226,9 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 60.dp)
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 148.dp, start = 16.dp, end = 16.dp)
         ) {
             Box(
                 modifier = Modifier

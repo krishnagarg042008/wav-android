@@ -19,6 +19,7 @@ data class StreamResult(
     val userAgent: String,
     val durationMs: Long = 0L,
     val isHls: Boolean = false,
+    val clientLabel: String = "",
     val sourceClient: String = ""
 )
 

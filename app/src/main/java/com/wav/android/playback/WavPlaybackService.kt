@@ -26,9 +26,14 @@ class WavPlaybackService : MediaSessionService() {
         super.onCreate()
 
         val streamClient = YtMusicRepository.httpClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
             .addInterceptor { chain ->
                 val req = chain.request().newBuilder()
                     .header("User-Agent", PlaybackBridge.currentUserAgent)
+                    .header("Accept", "*/*")
+                    .removeHeader("Origin")
+                    .removeHeader("Referer")
                     .build()
                 chain.proceed(req)
             }
@@ -47,6 +52,12 @@ class WavPlaybackService : MediaSessionService() {
             )
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+
+        // Audio-only playback even if a muxed or HLS fallback stream is selected
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
             .build()
 
         exoPlayer = player
