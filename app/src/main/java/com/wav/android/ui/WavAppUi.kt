@@ -32,14 +32,12 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -48,8 +46,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -99,9 +95,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -113,7 +110,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -126,11 +122,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -144,10 +142,7 @@ import com.wav.android.playback.YtWebViewEngine
 import com.wav.android.viewmodel.PlayerUiState
 import com.wav.android.viewmodel.PlayerViewModel
 import kotlinx.coroutines.launch
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
 
 private val ObsidianBg = Color(0xFF07070B)
 private val GlassCard = Color(0x16FFFFFF)
@@ -168,7 +163,7 @@ private fun Modifier.tactileClick(
     val scale by animateFloatAsState(
         targetValue = if (pressed && enabled) pressedScale else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
+            dampingRatio = 0.78f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "tactileScale"
@@ -198,7 +193,7 @@ private fun rememberShimmerBrush(): Brush {
         initialValue = -400f,
         targetValue = 1200f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "shimmerShift"
@@ -215,46 +210,56 @@ private fun rememberShimmerBrush(): Brush {
 }
 
 @Composable
+private fun rememberSmoothPositionState(
+    trackId: String,
+    positionMs: Long,
+    positionUpdatedAtMs: Long,
+    durationMs: Long,
+    isPlaying: Boolean,
+    isBuffering: Boolean
+): State<Long> {
+    val state = remember(trackId) { mutableLongStateOf(positionMs) }
+
+    LaunchedEffect(trackId, positionMs, positionUpdatedAtMs, isPlaying, isBuffering) {
+        val cur = state.longValue
+        val basePos = if (isPlaying && positionMs in (cur - 160L)..cur) cur else positionMs
+        state.longValue = basePos
+        if (!isPlaying || isBuffering) return@LaunchedEffect
+
+        val anchorElapsed = if (positionUpdatedAtMs > 0L) positionUpdatedAtMs else SystemClock.elapsedRealtime()
+        while (true) {
+            withFrameNanos {
+                val delta = (SystemClock.elapsedRealtime() - anchorElapsed).coerceIn(0L, 1200L)
+                val next = basePos + delta
+                state.longValue = if (durationMs > 0L) next.coerceAtMost(durationMs) else next
+            }
+        }
+    }
+    return state
+}
+
+@Composable
 fun WavRootScreen(viewModel: PlayerViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
     val primaryColor by animateColorAsState(
         targetValue = Color(state.accentColor),
-        animationSpec = tween(900),
+        animationSpec = tween(750),
         label = "primaryColor"
     )
     val secondaryColor by animateColorAsState(
         targetValue = Color(state.accentSecondary),
-        animationSpec = tween(900),
+        animationSpec = tween(750),
         label = "secondaryColor"
     )
     val tertiaryColor by animateColorAsState(
         targetValue = Color(state.accentTertiary),
-        animationSpec = tween(900),
+        animationSpec = tween(750),
         label = "tertiaryColor"
     )
 
-    val sheetOpen = state.playerExpanded && state.currentTrack != null
-    val bgDepthScale by animateFloatAsState(
-        targetValue = if (sheetOpen) 0.93f else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "bgDepthScale"
-    )
-    val bgDepthRadius by animateDpAsState(
-        targetValue = if (sheetOpen) 28.dp else 0.dp,
-        animationSpec = tween(320),
-        label = "bgDepthRadius"
-    )
-    val bgDimAlpha by animateFloatAsState(
-        targetValue = if (sheetOpen) 0.55f else 0f,
-        animationSpec = tween(300),
-        label = "bgDimAlpha"
-    )
-
-    val smoothPositionMs = rememberSmoothPositionMs(
+    // Passed as State<Long> — NEVER read .value here so WavRootScreen never recomposes at 60fps
+    val smoothPositionState = rememberSmoothPositionState(
         trackId = state.currentTrack?.id.orEmpty(),
         positionMs = state.positionMs,
         positionUpdatedAtMs = state.positionUpdatedAtMs,
@@ -262,6 +267,8 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
         isPlaying = state.isPlaying,
         isBuffering = state.isBuffering
     )
+
+    val sheetOpen = state.playerExpanded && state.currentTrack != null
 
     BackHandler(enabled = state.playerExpanded) {
         if (state.showLyrics || state.showQueue) {
@@ -274,32 +281,27 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(ObsidianBg)
     ) {
-        // Real 320x200dp YouTube watch engine occluded behind opaque UI
+        // Real 320x200dp YouTube watch engine hidden cleanly behind an opaque full-screen shield
         AndroidView(
             factory = { ctx -> YtWebViewEngine.getOrCreateWebView(ctx.applicationContext) },
             modifier = Modifier.size(width = 320.dp, height = 200.dp)
         )
 
-        // Main App Layer (gently recedes in depth when Now Playing opens)
+        // Opaque full-screen shield (prevents WebView from ever peeking out during transitions)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = bgDepthScale
-                    scaleY = bgDepthScale
-                }
-                .clip(RoundedCornerShape(bgDepthRadius))
                 .background(ObsidianBg)
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to primaryColor.copy(alpha = 0.32f),
+                        0.45f to secondaryColor.copy(alpha = 0.24f),
+                        1.0f to ObsidianBg
+                    )
+                )
         ) {
-            AmbientAuraBackdrop(
-                primary = primaryColor,
-                secondary = secondaryColor,
-                tertiary = tertiaryColor,
-                intensity = 0.42f
-            )
-
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -353,13 +355,11 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                             .background(Color.White.copy(alpha = 0.08f))
                             .border(1.dp, GlassBorder, RoundedCornerShape(50))
                             .padding(horizontal = 12.dp, vertical = 5.dp)
-                            .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
                     ) {
                         AnimatedContent(
                             targetState = state.activeTab,
                             transitionSpec = {
-                                (fadeIn(tween(180)) + slideInVertically { it / 2 }) togetherWith
-                                    (fadeOut(tween(140)) + slideOutVertically { -it / 2 })
+                                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
                             },
                             label = "tabBadge"
                         ) { tab ->
@@ -377,21 +377,17 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                     }
                 }
 
-                // Smooth Directional Tab Content Switcher
+                // Clean Directional Tab Switcher
                 Box(modifier = Modifier.weight(1f)) {
                     AnimatedContent(
                         targetState = state.activeTab,
                         transitionSpec = {
                             val forward = targetState.ordinal > initialState.ordinal
-                            val enter = fadeIn(tween(260, easing = FastOutSlowInEasing)) +
-                                slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) {
-                                    if (forward) it / 8 else -it / 8
-                                } +
-                                scaleIn(initialScale = 0.985f, animationSpec = tween(260))
-                            val exit = fadeOut(tween(180, easing = FastOutSlowInEasing)) +
-                                slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) {
-                                    if (forward) -it / 10 else it / 10
+                            val enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) {
+                                    if (forward) it / 10 else -it / 10
                                 }
+                            val exit = fadeOut(tween(160, easing = FastOutSlowInEasing))
                             enter togetherWith exit
                         },
                         label = "mainTabTransition"
@@ -424,17 +420,14 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                     }
                 }
 
-                // Smoothly Appearing Floating Mini-Player (swipe left/right to skip, tap to expand)
+                // Floating Glass Mini-Player
                 AnimatedVisibility(
                     visible = state.currentTrack != null,
                     enter = slideInVertically(
-                        initialOffsetY = { it },
-                        animationSpec = spring(
-                            dampingRatio = 0.82f,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
-                    ) + fadeIn(tween(240)) + expandVertically(),
-                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(180)) + shrinkVertically()
+                        initialOffsetY = { it / 2 },
+                        animationSpec = tween(260, easing = FastOutSlowInEasing)
+                    ) + fadeIn(tween(220)) + expandVertically(),
+                    exit = fadeOut(tween(160)) + shrinkVertically()
                 ) {
                     state.currentTrack?.let { track ->
                         MiniPlayerBar(
@@ -442,13 +435,11 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                             accentColor = primaryColor,
                             isPlaying = state.isPlaying,
                             isBuffering = state.isBuffering,
-                            progress = if (state.durationMs > 0L) {
-                                (smoothPositionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
-                            } else 0f,
+                            positionState = smoothPositionState,
+                            durationMs = state.durationMs,
                             onExpand = { viewModel.setPlayerExpanded(true) },
                             onTogglePlay = { viewModel.togglePlayPause() },
-                            onNext = { viewModel.playNext() },
-                            onPrev = { viewModel.playPrevious() }
+                            onNext = { viewModel.playNext() }
                         )
                     }
                 }
@@ -459,35 +450,23 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                     onSelect = { viewModel.setTab(it) }
                 )
             }
-
-            // Depth Dim Overlay when Sheet Opens
-            if (bgDimAlpha > 0.005f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = bgDimAlpha))
-                )
-            }
         }
 
-        // Full-Screen Interactive Liquid Glass Now Playing Sheet
+        // Full-Screen Liquid Glass Now Playing Sheet
         AnimatedVisibility(
             visible = sheetOpen,
             enter = slideInVertically(
                 initialOffsetY = { it },
-                animationSpec = spring(
-                    dampingRatio = 0.88f,
-                    stiffness = 340f
-                )
-            ) + fadeIn(tween(200)),
+                animationSpec = tween(300, easing = FastOutSlowInEasing)
+            ) + fadeIn(tween(180)),
             exit = slideOutVertically(
                 targetOffsetY = { it },
-                animationSpec = tween(260, easing = FastOutSlowInEasing)
-            ) + fadeOut(tween(180))
+                animationSpec = tween(240, easing = FastOutSlowInEasing)
+            ) + fadeOut(tween(160))
         ) {
             NowPlayingSheet(
                 state = state,
-                smoothPositionMs = smoothPositionMs,
+                positionState = smoothPositionState,
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 tertiaryColor = tertiaryColor,
@@ -505,11 +484,11 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        // Toast / Status Banner (Floats above all layers with spring entrance)
+        // Toast / Status Banner
         AnimatedVisibility(
             visible = state.statusBanner != null,
-            enter = fadeIn(tween(200)) + slideInVertically(initialOffsetY = { it / 2 }) + scaleIn(initialScale = 0.92f),
-            exit = fadeOut(tween(180)) + slideOutVertically(targetOffsetY = { it / 2 }) + scaleOut(targetScale = 0.94f),
+            enter = fadeIn(tween(180)) + slideInVertically(initialOffsetY = { it / 3 }),
+            exit = fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
@@ -534,98 +513,13 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
 }
 
 @Composable
-private fun AmbientAuraBackdrop(
-    primary: Color,
-    secondary: Color,
-    tertiary: Color,
-    intensity: Float
-) {
-    val infinite = rememberInfiniteTransition(label = "aura")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 16000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "auraPhase"
-    )
-
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val w = size.width.coerceAtLeast(1f)
-        val h = size.height.coerceAtLeast(1f)
-
-        val x1 = w * (0.28f + 0.14f * cos(phase))
-        val y1 = h * (0.20f + 0.08f * sin(phase))
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(primary.copy(alpha = intensity), Color.Transparent),
-                center = Offset(x1, y1),
-                radius = (w * 0.95f).coerceAtLeast(1f)
-            )
-        )
-
-        val x2 = w * (0.76f + 0.14f * sin(phase * 0.8f))
-        val y2 = h * (0.52f + 0.10f * cos(phase * 0.8f))
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(secondary.copy(alpha = intensity * 0.85f), Color.Transparent),
-                center = Offset(x2, y2),
-                radius = (w * 1.05f).coerceAtLeast(1f)
-            )
-        )
-
-        val x3 = w * (0.42f + 0.10f * cos(phase * 1.1f))
-        val y3 = h * 0.86f
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(tertiary.copy(alpha = intensity * 0.7f), Color.Transparent),
-                center = Offset(x3, y3),
-                radius = (w * 0.9f).coerceAtLeast(1f)
-            )
-        )
-    }
-}
-
-@Composable
-private fun rememberSmoothPositionMs(
-    trackId: String,
-    positionMs: Long,
-    positionUpdatedAtMs: Long,
-    durationMs: Long,
-    isPlaying: Boolean,
-    isBuffering: Boolean
-): Long {
-    var smoothMs by remember(trackId) { mutableLongStateOf(positionMs) }
-
-    LaunchedEffect(trackId, positionMs, positionUpdatedAtMs, isPlaying, isBuffering) {
-        val basePos = if (isPlaying && positionMs in (smoothMs - 140L)..smoothMs) {
-            smoothMs
-        } else {
-            positionMs
-        }
-        smoothMs = basePos
-        if (!isPlaying || isBuffering) return@LaunchedEffect
-
-        val anchorElapsed = if (positionUpdatedAtMs > 0L) positionUpdatedAtMs else SystemClock.elapsedRealtime()
-        while (true) {
-            withFrameNanos {
-                val delta = (SystemClock.elapsedRealtime() - anchorElapsed).coerceIn(0L, 1200L)
-                val next = basePos + delta
-                smoothMs = if (durationMs > 0L) next.coerceAtMost(durationMs) else next
-            }
-        }
-    }
-    return smoothMs
-}
-
-@Composable
 private fun HomeSkeleton() {
     val shimmer = rememberShimmerBrush()
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = 8.dp, bottom = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(28.dp)
+        verticalArrangement = Arrangement.spacedBy(28.dp),
+        userScrollEnabled = false
     ) {
         items(3) {
             Column {
@@ -742,10 +636,10 @@ private fun HomeTabContent(
                 Spacer(Modifier.height(12.dp))
                 Box(
                     modifier = Modifier
+                        .tactileClick { onRetry() }
                         .clip(RoundedCornerShape(50))
                         .background(Color.White.copy(alpha = 0.14f))
                         .border(1.dp, GlassBorder, RoundedCornerShape(50))
-                        .tactileClick { onRetry() }
                         .padding(horizontal = 20.dp, vertical = 9.dp)
                 ) {
                     Text("Retry", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -761,7 +655,7 @@ private fun HomeTabContent(
         verticalArrangement = Arrangement.spacedBy(26.dp)
     ) {
         items(shelves, key = { it.title }) { shelf ->
-            Column(modifier = Modifier.animateItem()) {
+            Column {
                 Text(
                     text = shelf.title,
                     color = Color.White,
@@ -777,22 +671,10 @@ private fun HomeTabContent(
                 ) {
                     items(shelf.tracks, key = { "${shelf.title}_${it.id}" }) { track ->
                         val isCurrent = track.id == currentTrackId
-                        val borderColor by animateColorAsState(
-                            targetValue = if (isCurrent) EmeraldGlow.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.14f),
-                            animationSpec = tween(300),
-                            label = "cardBorder"
-                        )
-                        val titleColor by animateColorAsState(
-                            targetValue = if (isCurrent) EmeraldGlow else Color.White,
-                            animationSpec = tween(260),
-                            label = "cardTitle"
-                        )
-
                         Column(
                             modifier = Modifier
                                 .width(152.dp)
-                                .animateItem()
-                                .tactileClick(pressedScale = 0.93f) { onTrackClick(track) }
+                                .tactileClick(pressedScale = 0.94f) { onTrackClick(track) }
                         ) {
                             Box {
                                 AsyncImage(
@@ -801,34 +683,23 @@ private fun HomeTabContent(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .size(152.dp)
-                                        .shadow(
-                                            elevation = if (isCurrent) 18.dp else 10.dp,
-                                            shape = RoundedCornerShape(22.dp),
-                                            ambientColor = Color.Black,
-                                            spotColor = Color.Black
-                                        )
                                         .clip(RoundedCornerShape(22.dp))
                                         .background(GlassCard)
                                         .border(
                                             width = if (isCurrent) 1.5.dp else 1.dp,
-                                            color = borderColor,
+                                            color = if (isCurrent) EmeraldGlow.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.14f),
                                             shape = RoundedCornerShape(22.dp)
                                         )
                                 )
-                                androidx.compose.animation.AnimatedVisibility(
-                                    visible = isCurrent,
-                                    enter = scaleIn(spring(dampingRatio = 0.65f)) + fadeIn(),
-                                    exit = scaleOut() + fadeOut(),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(8.dp)
-                                ) {
+                                if (isCurrent) {
                                     Box(
                                         modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(8.dp)
                                             .size(28.dp)
                                             .clip(CircleShape)
-                                            .background(Color(0xCC0A0A10))
-                                            .border(1.dp, EmeraldGlow.copy(alpha = 0.6f), CircleShape),
+                                            .background(Color(0xD90A0A10))
+                                            .border(1.dp, EmeraldGlow.copy(alpha = 0.65f), CircleShape),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
@@ -843,7 +714,7 @@ private fun HomeTabContent(
                             Spacer(Modifier.height(9.dp))
                             Text(
                                 text = track.title,
-                                color = titleColor,
+                                color = if (isCurrent) EmeraldGlow else Color.White,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -950,7 +821,6 @@ private fun SearchTabContent(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
-                            modifier = Modifier.animateItem(),
                             onClick = { onTrackClick(track) }
                         )
                     }
@@ -1007,7 +877,6 @@ private fun LibraryTabContent(
                 track = track,
                 isCurrent = track.id == currentTrackId,
                 isPlaying = isPlaying && track.id == currentTrackId,
-                modifier = Modifier.animateItem(),
                 onClick = { onTrackClick(idx) }
             )
         }
@@ -1019,32 +888,19 @@ private fun TrackRowItem(
     track: Track,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
-    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val bgColor by animateColorAsState(
-        targetValue = if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.05f),
-        animationSpec = tween(240),
-        label = "rowBg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (isCurrent) EmeraldGlow.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.08f),
-        animationSpec = tween(240),
-        label = "rowBorder"
-    )
-    val titleColor by animateColorAsState(
-        targetValue = if (isCurrent) EmeraldGlow else Color.White,
-        animationSpec = tween(240),
-        label = "rowTitle"
-    )
-
     Row(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .tactileClick(pressedScale = 0.97f) { onClick() }
+            .tactileClick(pressedScale = 0.975f) { onClick() }
             .clip(RoundedCornerShape(18.dp))
-            .background(bgColor)
-            .border(width = 1.dp, color = borderColor, shape = RoundedCornerShape(18.dp))
+            .background(if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.05f))
+            .border(
+                width = 1.dp,
+                color = if (isCurrent) EmeraldGlow.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.08f),
+                shape = RoundedCornerShape(18.dp)
+            )
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1061,7 +917,7 @@ private fun TrackRowItem(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = track.title,
-                color = titleColor,
+                color = if (isCurrent) EmeraldGlow else Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -1123,67 +979,53 @@ private fun LiveMiniBars(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun MiniPlayerProgressHairline(
+    positionState: State<Long>,
+    durationMs: Long
+) {
+    val pos = positionState.value
+    val progress = if (durationMs > 0L) (pos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .background(Color.White.copy(alpha = 0.10f))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(progress)
+                .fillMaxHeight()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(Color.White.copy(alpha = 0.7f), Color.White)
+                    )
+                )
+        )
+    }
+}
+
+@Composable
 private fun MiniPlayerBar(
     track: Track,
     accentColor: Color,
     isPlaying: Boolean,
     isBuffering: Boolean,
-    progress: Float,
+    positionState: State<Long>,
+    durationMs: Long,
     onExpand: () -> Unit,
     onTogglePlay: () -> Unit,
-    onNext: () -> Unit,
-    onPrev: () -> Unit
+    onNext: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-    val view = LocalView.current
-    val dragX = remember { Animatable(0f) }
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 6.dp)
-            .graphicsLayer {
-                translationX = dragX.value * 0.45f
-            }
-            .pointerInput(track.id) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        val v = dragX.value
-                        if (v < -130f) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onNext()
-                        } else if (v > 130f) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onPrev()
-                        }
-                        scope.launch {
-                            dragX.animateTo(
-                                0f,
-                                spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
-                            )
-                        }
-                    },
-                    onDragCancel = {
-                        scope.launch { dragX.animateTo(0f, spring()) }
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        scope.launch {
-                            dragX.snapTo((dragX.value + dragAmount).coerceIn(-240f, 240f))
-                        }
-                    }
-                )
-            }
             .tactileClick(pressedScale = 0.98f) { onExpand() }
-            .shadow(16.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black, spotColor = Color.Black)
             .clip(RoundedCornerShape(22.dp))
-            .background(Color(0xEB151520))
+            .background(Color(0xEE151520))
             .background(
                 Brush.horizontalGradient(
-                    listOf(
-                        accentColor.copy(alpha = 0.28f),
-                        Color.Transparent
-                    )
+                    listOf(accentColor.copy(alpha = 0.30f), Color.Transparent)
                 )
             )
             .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(22.dp))
@@ -1196,10 +1038,7 @@ private fun MiniPlayerBar(
         ) {
             AnimatedContent(
                 targetState = track,
-                transitionSpec = {
-                    (fadeIn(tween(240)) + slideInHorizontally(tween(240)) { it / 6 }) togetherWith
-                        (fadeOut(tween(180)) + slideOutHorizontally(tween(180)) { -it / 6 })
-                },
+                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
                 modifier = Modifier.weight(1f),
                 label = "miniTrackSwap"
             ) { t ->
@@ -1221,7 +1060,7 @@ private fun MiniPlayerBar(
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
-                            modifier = Modifier.basicMarquee()
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(1.dp))
                         Text(
@@ -1248,14 +1087,14 @@ private fun MiniPlayerBar(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .tactileClick(pressedScale = 0.85f) { onTogglePlay() },
+                        .tactileClick(pressedScale = 0.86f) { onTogglePlay() },
                     contentAlignment = Alignment.Center
                 ) {
                     AnimatedContent(
                         targetState = isPlaying,
                         transitionSpec = {
-                            (scaleIn(initialScale = 0.65f, animationSpec = spring(dampingRatio = 0.72f)) + fadeIn(tween(140))) togetherWith
-                                (scaleOut(targetScale = 0.65f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                            (scaleIn(initialScale = 0.72f, animationSpec = tween(150)) + fadeIn(tween(130))) togetherWith
+                                (scaleOut(targetScale = 0.72f, animationSpec = tween(110)) + fadeOut(tween(110)))
                         },
                         label = "miniPlayMorph"
                     ) { playing ->
@@ -1273,7 +1112,7 @@ private fun MiniPlayerBar(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .tactileClick(pressedScale = 0.85f) { onNext() },
+                    .tactileClick(pressedScale = 0.86f) { onNext() },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -1285,24 +1124,7 @@ private fun MiniPlayerBar(
             }
         }
 
-        // Sleek bottom progress hairline
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(2.5.dp)
-                .background(Color.White.copy(alpha = 0.10f))
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(progress)
-                    .fillMaxHeight()
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(Color.White.copy(alpha = 0.7f), Color.White)
-                        )
-                    )
-            )
-        }
+        MiniPlayerProgressHairline(positionState = positionState, durationMs = durationMs)
     }
 }
 
@@ -1316,7 +1138,7 @@ private fun WavBottomDock(
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 8.dp)
             .clip(RoundedCornerShape(26.dp))
-            .background(Color(0xCC11111A))
+            .background(Color(0xD911111A))
             .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(26.dp))
             .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1331,26 +1153,21 @@ private fun WavBottomDock(
             val selected = activeTab == tab
             val pillBg by animateColorAsState(
                 targetValue = if (selected) Color.White.copy(alpha = 0.15f) else Color.Transparent,
-                animationSpec = tween(220),
+                animationSpec = tween(200),
                 label = "dockPillBg"
             )
             val tint by animateColorAsState(
                 targetValue = if (selected) Color.White else Color.White.copy(alpha = 0.45f),
-                animationSpec = tween(220),
+                animationSpec = tween(200),
                 label = "dockTint"
             )
 
             Row(
                 modifier = Modifier
-                    .tactileClick(pressedScale = 0.92f) { onSelect(tab) }
+                    .tactileClick(pressedScale = 0.93f) { onSelect(tab) }
                     .clip(RoundedCornerShape(20.dp))
                     .background(pillBg)
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = 0.80f,
-                            stiffness = Spring.StiffnessMedium
-                        )
-                    )
+                    .animateContentSize(animationSpec = tween(220, easing = FastOutSlowInEasing))
                     .padding(horizontal = 18.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -1363,8 +1180,8 @@ private fun WavBottomDock(
                 )
                 AnimatedVisibility(
                     visible = selected,
-                    enter = fadeIn(tween(180)) + expandHorizontally(spring(stiffness = Spring.StiffnessMedium)),
-                    exit = fadeOut(tween(120)) + shrinkHorizontally(tween(160))
+                    enter = fadeIn(tween(160)) + expandHorizontally(tween(200)),
+                    exit = fadeOut(tween(110)) + shrinkHorizontally(tween(150))
                 ) {
                     Text(
                         text = label,
@@ -1382,7 +1199,7 @@ private fun WavBottomDock(
 @Composable
 private fun NowPlayingSheet(
     state: PlayerUiState,
-    smoothPositionMs: Long,
+    positionState: State<Long>,
     primaryColor: Color,
     secondaryColor: Color,
     tertiaryColor: Color,
@@ -1410,31 +1227,33 @@ private fun NowPlayingSheet(
     val inSideStage = stage != PlayerStage.SONG
 
     val sheetDragY = remember { Animatable(0f) }
+    var sheetHeightPx by remember { mutableFloatStateOf(1600f) }
     val artDragX = remember { Animatable(0f) }
-    var dragAxis by remember { mutableIntStateOf(0) } // 0=none, 1=horizontal, 2=vertical
 
     val artPlayScale by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1f else 0.90f,
+        targetValue = if (state.isPlaying) 1f else 0.92f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
+            dampingRatio = 0.78f,
             stiffness = Spring.StiffnessLow
         ),
         label = "artPlayScale"
     )
 
-    val dragProgress = (sheetDragY.value / 720f).coerceIn(0f, 1f)
-    val sheetCorner = (34f * dragProgress).dp
-
     fun finishVerticalDismiss() {
         if (sheetDragY.value > 220f) {
             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            onCollapse()
-            scope.launch { sheetDragY.snapTo(0f) }
+            scope.launch {
+                sheetDragY.animateTo(
+                    targetValue = sheetHeightPx,
+                    animationSpec = tween(180, easing = FastOutSlowInEasing)
+                )
+                onCollapse()
+            }
         } else {
             scope.launch {
                 sheetDragY.animateTo(
                     0f,
-                    spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium)
+                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium)
                 )
             }
         }
@@ -1443,22 +1262,20 @@ private fun NowPlayingSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { sheetHeightPx = it.height.toFloat().coerceAtLeast(800f) }
             .graphicsLayer {
                 translationY = sheetDragY.value
-                val sc = 1f - 0.05f * dragProgress
-                scaleX = sc
-                scaleY = sc
             }
-            .clip(RoundedCornerShape(topStart = sheetCorner, topEnd = sheetCorner))
             .background(ObsidianBg)
+            .background(
+                Brush.verticalGradient(
+                    0.0f to primaryColor.copy(alpha = 0.56f),
+                    0.46f to secondaryColor.copy(alpha = 0.62f),
+                    0.82f to tertiaryColor.copy(alpha = 0.45f),
+                    1.0f to Color(0xFF06060A)
+                )
+            )
     ) {
-        AmbientAuraBackdrop(
-            primary = primaryColor,
-            secondary = secondaryColor,
-            tertiary = tertiaryColor,
-            intensity = 0.65f
-        )
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1466,7 +1283,7 @@ private fun NowPlayingSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 8.dp)
         ) {
-            // Draggable Top Area (always lets you pull down to dismiss even in Lyrics/Queue)
+            // Draggable Top Header (pull down cleanly to dismiss)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1483,7 +1300,6 @@ private fun NowPlayingSheet(
                         )
                     }
             ) {
-                // Top Drag Pill
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
@@ -1495,7 +1311,6 @@ private fun NowPlayingSheet(
                         .tactileClick { onCollapse() }
                 )
 
-                // Top Sheet Bar with Smooth Sliding Glass Switcher
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1532,11 +1347,10 @@ private fun NowPlayingSheet(
                     Spacer(Modifier.width(38.dp))
                 }
 
-                // Compact Track Header when in Lyrics / Queue mode
                 AnimatedVisibility(
                     visible = inSideStage,
-                    enter = fadeIn(tween(220)) + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
-                    exit = fadeOut(tween(150)) + shrinkVertically(tween(180))
+                    enter = fadeIn(tween(200)) + expandVertically(tween(220)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(170))
                 ) {
                     Row(
                         modifier = Modifier
@@ -1565,7 +1379,7 @@ private fun NowPlayingSheet(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
-                                modifier = Modifier.basicMarquee()
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = track.artist,
@@ -1582,7 +1396,7 @@ private fun NowPlayingSheet(
                 }
             }
 
-            // Center Stage: Smooth Animated Transition between Artwork / Lyrics / Queue
+            // Center Stage: Artwork OR Lyrics OR Queue
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -1593,16 +1407,11 @@ private fun NowPlayingSheet(
                     targetState = stage,
                     transitionSpec = {
                         val forward = targetState.ordinal > initialState.ordinal
-                        val enter = fadeIn(tween(260, easing = FastOutSlowInEasing)) +
-                            slideInHorizontally(tween(300, easing = FastOutSlowInEasing)) {
-                                if (forward) it / 6 else -it / 6
-                            } +
-                            scaleIn(initialScale = 0.96f, animationSpec = tween(260))
-                        val exit = fadeOut(tween(180, easing = FastOutSlowInEasing)) +
-                            slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) {
-                                if (forward) -it / 8 else it / 8
-                            } +
-                            scaleOut(targetScale = 0.97f, animationSpec = tween(180))
+                        val enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                            slideInHorizontally(tween(250, easing = FastOutSlowInEasing)) {
+                                if (forward) it / 8 else -it / 8
+                            }
+                        val exit = fadeOut(tween(160, easing = FastOutSlowInEasing))
                         enter togetherWith exit
                     },
                     label = "sheetStageTransition"
@@ -1610,63 +1419,42 @@ private fun NowPlayingSheet(
                     when (activeStage) {
                         PlayerStage.LYRICS -> LyricsStage(
                             state = state,
-                            smoothPositionMs = smoothPositionMs,
+                            positionState = positionState,
                             onSeek = onSeek,
                             onNudgeOffset = onNudgeLyricsOffset,
                             onResetOffset = onResetLyricsOffset
                         )
                         PlayerStage.QUEUE -> QueueStage(state = state, onJump = onJumpQueue)
                         PlayerStage.SONG -> {
-                            // Swipe Left/Right to skip track OR Pull Down to close sheet
+                            // Dedicated horizontal swipe on artwork for Next / Prev (conflict-free)
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .pointerInput(track.id) {
-                                        detectDragGestures(
-                                            onDragStart = { dragAxis = 0 },
+                                        detectHorizontalDragGestures(
                                             onDragEnd = {
-                                                if (dragAxis == 1) {
-                                                    val x = artDragX.value
-                                                    if (x < -160f) {
-                                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                                        onNext()
-                                                    } else if (x > 160f) {
-                                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                                        onPrev()
-                                                    }
-                                                    scope.launch {
-                                                        artDragX.animateTo(
-                                                            0f,
-                                                            spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
-                                                        )
-                                                    }
-                                                } else if (dragAxis == 2) {
-                                                    finishVerticalDismiss()
+                                                val x = artDragX.value
+                                                if (x < -150f) {
+                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                                    onNext()
+                                                } else if (x > 150f) {
+                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                                    onPrev()
                                                 }
-                                                dragAxis = 0
+                                                scope.launch {
+                                                    artDragX.animateTo(
+                                                        0f,
+                                                        spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium)
+                                                    )
+                                                }
                                             },
                                             onDragCancel = {
                                                 scope.launch { artDragX.animateTo(0f, spring()) }
-                                                finishVerticalDismiss()
-                                                dragAxis = 0
                                             },
-                                            onDrag = { change, dragAmount ->
+                                            onHorizontalDrag = { change, dragAmount ->
                                                 change.consume()
-                                                if (dragAxis == 0) {
-                                                    if (abs(dragAmount.x) > abs(dragAmount.y) * 1.1f) {
-                                                        dragAxis = 1
-                                                    } else if (dragAmount.y > 0f) {
-                                                        dragAxis = 2
-                                                    }
-                                                }
-                                                if (dragAxis == 1) {
-                                                    scope.launch {
-                                                        artDragX.snapTo((artDragX.value + dragAmount.x).coerceIn(-360f, 360f))
-                                                    }
-                                                } else if (dragAxis == 2) {
-                                                    scope.launch {
-                                                        sheetDragY.snapTo((sheetDragY.value + dragAmount.y).coerceAtLeast(0f))
-                                                    }
+                                                scope.launch {
+                                                    artDragX.snapTo((artDragX.value + dragAmount).coerceIn(-340f, 340f))
                                                 }
                                             }
                                         )
@@ -1676,14 +1464,8 @@ private fun NowPlayingSheet(
                                 AnimatedContent(
                                     targetState = track,
                                     transitionSpec = {
-                                        val enter = fadeIn(tween(320, easing = FastOutSlowInEasing)) +
-                                            scaleIn(
-                                                initialScale = 0.90f,
-                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
-                                            )
-                                        val exit = fadeOut(tween(200)) +
-                                            scaleOut(targetScale = 0.92f, animationSpec = tween(200))
-                                        enter togetherWith exit
+                                        (fadeIn(tween(260)) + scaleIn(initialScale = 0.93f, animationSpec = tween(260))) togetherWith
+                                            fadeOut(tween(170))
                                     },
                                     label = "artworkMorph"
                                 ) { t ->
@@ -1695,21 +1477,15 @@ private fun NowPlayingSheet(
                                             .fillMaxWidth(0.90f)
                                             .aspectRatio(1f)
                                             .graphicsLayer {
-                                                translationX = artDragX.value * 0.55f
-                                                rotationZ = (artDragX.value / 42f).coerceIn(-7f, 7f)
-                                                val s = artPlayScale * (1f - (abs(artDragX.value) / 2400f).coerceAtMost(0.08f))
+                                                translationX = artDragX.value * 0.50f
+                                                rotationZ = (artDragX.value / 48f).coerceIn(-6f, 6f)
+                                                val s = artPlayScale * (1f - (abs(artDragX.value) / 2600f).coerceAtMost(0.07f))
                                                 scaleX = s
                                                 scaleY = s
                                             }
-                                            .shadow(
-                                                elevation = 36.dp,
-                                                shape = RoundedCornerShape(30.dp),
-                                                ambientColor = primaryColor,
-                                                spotColor = primaryColor
-                                            )
-                                            .clip(RoundedCornerShape(30.dp))
+                                            .clip(RoundedCornerShape(28.dp))
                                             .background(GlassCard)
-                                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(30.dp))
+                                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(28.dp))
                                     )
                                 }
                             }
@@ -1718,11 +1494,11 @@ private fun NowPlayingSheet(
                 }
             }
 
-            // Full Track Title & Artist (smoothly morphs on track change & collapses in side stages)
+            // Full Track Title & Artist
             AnimatedVisibility(
                 visible = !inSideStage,
-                enter = fadeIn(tween(220)) + expandVertically(),
-                exit = fadeOut(tween(150)) + shrinkVertically()
+                enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
             ) {
                 Column(
                     modifier = Modifier
@@ -1732,8 +1508,7 @@ private fun NowPlayingSheet(
                     AnimatedContent(
                         targetState = track,
                         transitionSpec = {
-                            (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 4 }) togetherWith
-                                (fadeOut(tween(160)) + slideOutVertically(tween(160)) { -it / 4 })
+                            fadeIn(tween(220)) togetherWith fadeOut(tween(150))
                         },
                         label = "titleMorph"
                     ) { t ->
@@ -1761,9 +1536,9 @@ private fun NowPlayingSheet(
                 }
             }
 
-            // Custom Smooth Pill Seekbar
+            // Scoped Smooth Pill Seekbar (only this leaf reads positionState.value)
             WavSeekBar(
-                positionMs = smoothPositionMs,
+                positionState = positionState,
                 durationMs = state.durationMs,
                 onSeek = onSeek
             )
@@ -1780,7 +1555,7 @@ private fun NowPlayingSheet(
             ) {
                 val shuffleDotScale by animateFloatAsState(
                     targetValue = if (state.shuffleEnabled) 1f else 0f,
-                    animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                    animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
                     label = "shuffleDot"
                 )
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1788,7 +1563,7 @@ private fun NowPlayingSheet(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .tactileClick(pressedScale = 0.84f) { onToggleShuffle() },
+                            .tactileClick(pressedScale = 0.86f) { onToggleShuffle() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -1810,7 +1585,7 @@ private fun NowPlayingSheet(
                     modifier = Modifier
                         .size(54.dp)
                         .clip(CircleShape)
-                        .tactileClick(pressedScale = 0.84f) { onPrev() },
+                        .tactileClick(pressedScale = 0.86f) { onPrev() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -1824,8 +1599,7 @@ private fun NowPlayingSheet(
                 Box(
                     modifier = Modifier
                         .size(72.dp)
-                        .tactileClick(pressedScale = 0.88f) { onTogglePlay() }
-                        .shadow(20.dp, CircleShape, ambientColor = Color.White, spotColor = primaryColor)
+                        .tactileClick(pressedScale = 0.89f) { onTogglePlay() }
                         .clip(CircleShape)
                         .background(Color.White),
                     contentAlignment = Alignment.Center
@@ -1840,11 +1614,8 @@ private fun NowPlayingSheet(
                         AnimatedContent(
                             targetState = state.isPlaying,
                             transitionSpec = {
-                                (scaleIn(
-                                    initialScale = 0.60f,
-                                    animationSpec = spring(dampingRatio = 0.68f, stiffness = 520f)
-                                ) + fadeIn(tween(150))) togetherWith
-                                    (scaleOut(targetScale = 0.60f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                                (scaleIn(initialScale = 0.68f, animationSpec = tween(150)) + fadeIn(tween(140))) togetherWith
+                                    (scaleOut(targetScale = 0.68f, animationSpec = tween(110)) + fadeOut(tween(110)))
                             },
                             label = "heroPlayMorph"
                         ) { playing ->
@@ -1862,7 +1633,7 @@ private fun NowPlayingSheet(
                     modifier = Modifier
                         .size(54.dp)
                         .clip(CircleShape)
-                        .tactileClick(pressedScale = 0.84f) { onNext() },
+                        .tactileClick(pressedScale = 0.86f) { onNext() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -1875,7 +1646,7 @@ private fun NowPlayingSheet(
 
                 val repeatDotScale by animateFloatAsState(
                     targetValue = if (state.repeatMode != 0) 1f else 0f,
-                    animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                    animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
                     label = "repeatDot"
                 )
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1883,7 +1654,7 @@ private fun NowPlayingSheet(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .tactileClick(pressedScale = 0.84f) { onCycleRepeat() },
+                            .tactileClick(pressedScale = 0.86f) { onCycleRepeat() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -1920,21 +1691,17 @@ private fun SlidingStageSwitcher(
             .width(216.dp)
             .height(36.dp)
             .clip(RoundedCornerShape(50))
-            .background(Color.Black.copy(alpha = 0.32f))
+            .background(Color.Black.copy(alpha = 0.34f))
             .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
             .padding(3.dp)
     ) {
         val segWidth = maxWidth / 3f
         val pillOffset by animateDpAsState(
             targetValue = segWidth * stage.ordinal,
-            animationSpec = spring(
-                dampingRatio = 0.78f,
-                stiffness = 440f
-            ),
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
             label = "stagePillOffset"
         )
 
-        // Smoothly sliding glass indicator pill
         Box(
             modifier = Modifier
                 .offset(x = pillOffset)
@@ -1949,7 +1716,7 @@ private fun SlidingStageSwitcher(
                 val active = itemStage == stage
                 val textColor by animateColorAsState(
                     targetValue = if (active) Color.Black else Color.White.copy(alpha = 0.72f),
-                    animationSpec = tween(200),
+                    animationSpec = tween(180),
                     label = "segText"
                 )
                 Box(
@@ -1973,7 +1740,7 @@ private fun SlidingStageSwitcher(
 
 @Composable
 private fun WavSeekBar(
-    positionMs: Long,
+    positionState: State<Long>,
     durationMs: Long,
     onSeek: (Long) -> Unit
 ) {
@@ -1982,11 +1749,11 @@ private fun WavSeekBar(
     var dragPosMs by remember { mutableLongStateOf(0L) }
     var barWidthPx by remember { mutableFloatStateOf(1f) }
 
-    val displayMs = if (dragging) dragPosMs else positionMs
+    val displayMs = if (dragging) dragPosMs else positionState.value
     val fraction = (displayMs.toFloat() / maxMs.toFloat()).coerceIn(0f, 1f)
     val trackHeight by animateDpAsState(
         targetValue = if (dragging) 9.dp else 5.dp,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+        animationSpec = tween(140),
         label = "seekHeight"
     )
 
@@ -2033,7 +1800,7 @@ private fun WavSeekBar(
                         .clip(RoundedCornerShape(50))
                         .background(
                             Brush.horizontalGradient(
-                                listOf(Color.White.copy(alpha = 0.80f), Color.White)
+                                listOf(Color.White.copy(alpha = 0.82f), Color.White)
                             )
                         )
                 )
@@ -2060,11 +1827,10 @@ private fun WavSeekBar(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LyricsStage(
     state: PlayerUiState,
-    smoothPositionMs: Long,
+    positionState: State<Long>,
     onSeek: (Long) -> Unit,
     onNudgeOffset: (Long) -> Unit,
     onResetOffset: () -> Unit
@@ -2109,11 +1875,15 @@ private fun LyricsStage(
         return
     }
 
-    val effectivePosMs = smoothPositionMs + state.lyricsOffsetMs
-
-    val activeIdx = remember(effectivePosMs / 40L, lyrics) {
-        if (!lyrics.isSynced) -1
-        else lyrics.lines.indexOfLast { it.timeMs <= effectivePosMs + 120L }
+    // derivedStateOf ensures LyricsStage ONLY recomposes when the active line index changes
+    val activeIdx by remember(lyrics, state.lyricsOffsetMs) {
+        derivedStateOf {
+            if (!lyrics.isSynced) -1
+            else {
+                val eff = positionState.value + state.lyricsOffsetMs
+                lyrics.lines.indexOfLast { it.timeMs <= eff + 100L }
+            }
+        }
     }
 
     val listState = rememberLazyListState()
@@ -2134,8 +1904,8 @@ private fun LyricsStage(
                     drawRect(
                         brush = Brush.verticalGradient(
                             0.0f to Color.Transparent,
-                            0.12f to Color.Black,
-                            0.84f to Color.Black,
+                            0.10f to Color.Black,
+                            0.85f to Color.Black,
                             1.0f to Color.Transparent
                         ),
                         blendMode = BlendMode.DstIn
@@ -2145,18 +1915,17 @@ private fun LyricsStage(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 86.dp, bottom = 150.dp),
+                contentPadding = PaddingValues(top = 80.dp, bottom = 150.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp)
             ) {
                 itemsIndexed(lyrics.lines) { idx, line ->
-                    val isActive = idx == activeIdx
-                    val isPast = activeIdx >= 0 && idx < activeIdx
                     KineticLyricRow(
                         line = line,
                         isSynced = lyrics.isSynced,
-                        isActive = isActive,
-                        isPast = isPast,
-                        effectivePosMs = effectivePosMs,
+                        isActive = idx == activeIdx,
+                        isPast = activeIdx >= 0 && idx < activeIdx,
+                        positionState = positionState,
+                        lyricsOffsetMs = state.lyricsOffsetMs,
                         onTap = {
                             if (lyrics.isSynced) {
                                 onSeek((line.timeMs - state.lyricsOffsetMs).coerceAtLeast(0L))
@@ -2195,7 +1964,7 @@ private fun LyricsStage(
                         modifier = Modifier
                             .size(22.dp)
                             .clip(CircleShape)
-                            .tactileClick(pressedScale = 0.82f) { onNudgeOffset(-250L) },
+                            .tactileClick(pressedScale = 0.84f) { onNudgeOffset(-250L) },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -2221,7 +1990,7 @@ private fun LyricsStage(
                         modifier = Modifier
                             .size(22.dp)
                             .clip(CircleShape)
-                            .tactileClick(pressedScale = 0.82f) { onNudgeOffset(250L) },
+                            .tactileClick(pressedScale = 0.84f) { onNudgeOffset(250L) },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -2237,19 +2006,19 @@ private fun LyricsStage(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun KineticLyricRow(
     line: LyricLine,
     isSynced: Boolean,
     isActive: Boolean,
     isPast: Boolean,
-    effectivePosMs: Long,
+    positionState: State<Long>,
+    lyricsOffsetMs: Long,
     onTap: () -> Unit
 ) {
     val rowScale by animateFloatAsState(
-        targetValue = if (isActive) 1.04f else 0.95f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+        targetValue = if (isActive) 1.04f else 0.94f,
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
         label = "lyricScale"
     )
     val rowAlpha by animateFloatAsState(
@@ -2259,7 +2028,7 @@ private fun KineticLyricRow(
             isPast -> 0.36f
             else -> 0.28f
         },
-        animationSpec = tween(320, easing = FastOutSlowInEasing),
+        animationSpec = tween(280, easing = FastOutSlowInEasing),
         label = "lyricAlpha"
     )
 
@@ -2272,76 +2041,39 @@ private fun KineticLyricRow(
                 alpha = if (isSynced && isActive && line.words.isNotEmpty()) 1f else rowAlpha
                 transformOrigin = TransformOrigin(0f, 0.5f)
             }
-            .clip(RoundedCornerShape(12.dp))
-            .tactileClick(enabled = isSynced, pressedScale = 0.97f) { onTap() }
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = isSynced) { onTap() }
             .padding(vertical = 2.dp)
     ) {
         if (isSynced && isActive && line.words.isNotEmpty()) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                line.words.forEach { w ->
+            // ONLY the single active lyric row reads positionState.value — zero layout shift, safe for Hindi/Punjabi/English
+            val effMs = positionState.value + lyricsOffsetMs
+            val styled = buildAnnotatedString {
+                line.words.forEachIndexed { idx, w ->
+                    if (idx > 0) append(" ")
                     val span = (w.endMs - w.startMs).coerceAtLeast(1L).toFloat()
-                    val prog = ((effectivePosMs - w.startMs).toFloat() / span).coerceIn(0f, 1f)
-                    val liftPx = -5.0f * sin(prog * PI).toFloat()
-
-                    val wordModifier = Modifier.graphicsLayer {
-                        translationY = liftPx
-                    }
-
-                    when {
-                        prog <= 0.005f -> {
-                            Text(
-                                text = w.text,
-                                color = Color.White.copy(alpha = 0.34f),
-                                fontSize = 25.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                lineHeight = 32.sp,
-                                modifier = wordModifier
-                            )
-                        }
-                        prog >= 0.995f -> {
-                            Text(
-                                text = w.text,
-                                color = Color.White,
-                                fontSize = 25.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                lineHeight = 32.sp,
-                                modifier = wordModifier
-                            )
-                        }
-                        else -> {
-                            val edge = prog.coerceIn(0.02f, 0.98f)
-                            val featherEnd = (edge + 0.14f).coerceAtMost(1f)
-                            val sweepBrush = Brush.horizontalGradient(
-                                0f to Color.White,
-                                edge to Color.White,
-                                featherEnd to Color.White.copy(alpha = 0.34f),
-                                1f to Color.White.copy(alpha = 0.34f)
-                            )
-                            Text(
-                                text = w.text,
-                                style = TextStyle(
-                                    brush = sweepBrush,
-                                    fontSize = 25.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    lineHeight = 32.sp
-                                ),
-                                modifier = wordModifier
-                            )
-                        }
+                    val t = ((effMs - w.startMs).toFloat() / span).coerceIn(0f, 1f)
+                    val eased = t * t * (3f - 2f * t)
+                    val a = 0.34f + 0.66f * eased
+                    withStyle(SpanStyle(color = Color.White.copy(alpha = a))) {
+                        append(w.text)
                     }
                 }
             }
+            Text(
+                text = styled,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.ExtraBold,
+                lineHeight = 31.sp
+            )
         } else {
+            // Identical fontSize & lineHeight guarantees zero LazyColumn layout jump during scroll
             Text(
                 text = line.text,
                 color = Color.White,
-                fontSize = if (isActive) 25.sp else 20.sp,
-                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
-                lineHeight = if (isActive) 32.sp else 27.sp
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold,
+                lineHeight = 31.sp
             )
         }
     }
@@ -2363,7 +2095,6 @@ private fun QueueStage(
                 track = track,
                 isCurrent = idx == state.currentIndex,
                 isPlaying = state.isPlaying && idx == state.currentIndex,
-                modifier = Modifier.animateItem(),
                 onClick = { onJump(idx) }
             )
         }
