@@ -236,7 +236,7 @@ object YtWebViewEngine {
       setState("paused");
     }
 
-    if (validCt && (Math.abs(ct - lastCt) >= 0.1 || validDur)) {
+    if (validCt && (Math.abs(ct - lastCt) >= 0.04 || validDur)) {
       lastCt = ct;
       emit({
         type: "progress",
@@ -247,7 +247,7 @@ object YtWebViewEngine {
     }
   };
 
-  setInterval(window.__wavTick, 380);
+  setInterval(window.__wavTick, 250);
   window.__wavTick();
 })();
 """

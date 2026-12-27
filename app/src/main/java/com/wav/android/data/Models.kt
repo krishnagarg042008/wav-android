@@ -14,23 +14,23 @@ data class HomeShelf(
     val tracks: List<Track>
 )
 
-data class StreamResult(
-    val url: String,
-    val userAgent: String,
-    val durationMs: Long = 0L,
-    val isHls: Boolean = false,
-    val clientLabel: String = "",
-    val sourceClient: String = ""
+data class LyricWord(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String
 )
 
 data class LyricLine(
     val timeMs: Long,
-    val text: String
+    val endTimeMs: Long,
+    val text: String,
+    val words: List<LyricWord> = emptyList()
 )
 
 data class ParsedLyrics(
     val lines: List<LyricLine>,
     val isSynced: Boolean,
+    val hasExactWordTiming: Boolean = false,
     val source: String
 )
 

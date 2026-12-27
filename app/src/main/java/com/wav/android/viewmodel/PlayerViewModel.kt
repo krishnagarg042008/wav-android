@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.drawable.BitmapDrawable
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
@@ -47,6 +48,7 @@ data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
+    val positionUpdatedAtMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = 0, // 0=off, 1=all, 2=one
@@ -55,8 +57,10 @@ data class PlayerUiState(
     val showQueue: Boolean = false,
     val lyrics: ParsedLyrics? = null,
     val loadingLyrics: Boolean = false,
-    val accentColor: Int = 0xFF3A4B7C.toInt(),
-    val accentSecondary: Int = 0xFF1A1E2E.toInt(),
+    val lyricsOffsetMs: Long = 0L,
+    val accentColor: Int = 0xFF4F5D95.toInt(),
+    val accentSecondary: Int = 0xFF1D233B.toInt(),
+    val accentTertiary: Int = 0xFF2B1B3D.toInt(),
     val recentTracks: List<Track> = emptyList(),
     val statusBanner: String? = null
 ) {
@@ -110,7 +114,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     "playing" -> {
                         errSkipJob?.cancel()
                         consecutiveErrors = 0
-                        _uiState.update { it.copy(isBuffering = false, isPlaying = true) }
+                        _uiState.update {
+                            it.copy(
+                                isBuffering = false,
+                                isPlaying = true,
+                                positionUpdatedAtMs = SystemClock.elapsedRealtime()
+                            )
+                        }
                         publishSessionNow()
                     }
                     "buffering" -> {
@@ -118,16 +128,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         publishSessionNow()
                     }
                     "paused" -> {
-                        _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
+                        _uiState.update {
+                            it.copy(
+                                isBuffering = false,
+                                isPlaying = false,
+                                positionUpdatedAtMs = SystemClock.elapsedRealtime()
+                            )
+                        }
                         publishSessionNow()
                     }
                 }
             }
             is YtEngineEvent.Progress -> {
                 if (ev.videoId.isNotBlank() && ev.videoId != activeId) return
+                val nowElapsed = SystemClock.elapsedRealtime()
                 _uiState.update {
                     it.copy(
                         positionMs = ev.positionMs,
+                        positionUpdatedAtMs = nowElapsed,
                         durationMs = if (ev.durationMs > 0L) ev.durationMs else it.durationMs
                     )
                 }
@@ -197,12 +215,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun toggleLyrics() {
-        _uiState.update { it.copy(showLyrics = !it.showLyrics, showQueue = false) }
+    fun setSheetStage(lyrics: Boolean, queue: Boolean) {
+        _uiState.update { it.copy(showLyrics = lyrics, showQueue = queue) }
     }
 
-    fun toggleQueue() {
-        _uiState.update { it.copy(showQueue = !it.showQueue, showLyrics = false) }
+    fun nudgeLyricsOffset(deltaMs: Long) {
+        _uiState.update { it.copy(lyricsOffsetMs = (it.lyricsOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)) }
+    }
+
+    fun resetLyricsOffset() {
+        _uiState.update { it.copy(lyricsOffsetMs = 0L) }
     }
 
     fun loadHome() {
@@ -273,19 +295,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         startTrackAtIndex(index, target)
     }
 
+    private fun parseDurationTextSec(text: String): Int {
+        val parts = text.trim().split(":").mapNotNull { it.toIntOrNull() }
+        return when (parts.size) {
+            2 -> parts[0] * 60 + parts[1]
+            3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
+            else -> 0
+        }
+    }
+
     private fun startTrackAtIndex(index: Int, track: Track) {
         errSkipJob?.cancel()
         saveRecentTrack(track)
         extractPalette(track.thumbnailUrl)
 
+        val expectedSec = parseDurationTextSec(track.durationText)
         _uiState.update {
             it.copy(
                 currentIndex = index,
                 isBuffering = true,
                 positionMs = 0L,
-                durationMs = 0L,
+                positionUpdatedAtMs = SystemClock.elapsedRealtime(),
+                durationMs = if (expectedSec > 0) expectedSec * 1000L else 0L,
                 lyrics = null,
-                loadingLyrics = true
+                loadingLyrics = true,
+                lyricsOffsetMs = 0L
             )
         }
         publishSessionNow()
@@ -293,7 +327,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         YtWebViewEngine.load(track.id)
 
         viewModelScope.launch {
-            val lyr = YtMusicRepository.fetchLyrics(track.title, track.artist)
+            val lyr = YtMusicRepository.fetchLyrics(track.title, track.artist, expectedSec)
             if (_uiState.value.currentTrack?.id == track.id) {
                 _uiState.update { it.copy(lyrics = lyr, loadingLyrics = false) }
             }
@@ -305,7 +339,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (state.currentTrack == null) return
         if (state.isPlaying) {
             YtWebViewEngine.pause()
-            _uiState.update { it.copy(isPlaying = false) }
+            _uiState.update {
+                it.copy(isPlaying = false, positionUpdatedAtMs = SystemClock.elapsedRealtime())
+            }
             publishSessionNow()
         } else {
             YtWebViewEngine.play()
@@ -315,7 +351,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun seekTo(ms: Long) {
         val clamped = ms.coerceAtLeast(0L)
         YtWebViewEngine.seekToMs(clamped)
-        _uiState.update { it.copy(positionMs = clamped) }
+        _uiState.update {
+            it.copy(positionMs = clamped, positionUpdatedAtMs = SystemClock.elapsedRealtime())
+        }
         publishSessionNow()
     }
 
@@ -400,10 +438,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val bmp = (res as? SuccessResult)?.drawable?.let { (it as? BitmapDrawable)?.bitmap }
                 if (bmp != null) {
                     val pal = Palette.from(bmp).generate()
-                    val primary = pal.getVibrantColor(pal.getDominantColor(0xFF3A4B7C.toInt()))
-                    val secondary = pal.getDarkMutedColor(0xFF141724.toInt())
+                    val primary = pal.getVibrantColor(pal.getDominantColor(0xFF4F5D95.toInt()))
+                    val secondary = pal.getDarkVibrantColor(pal.getMutedColor(0xFF1D233B.toInt()))
+                    val tertiary = pal.getDarkMutedColor(0xFF181629.toInt())
                     withContext(Dispatchers.Main) {
-                        _uiState.update { it.copy(accentColor = primary, accentSecondary = secondary) }
+                        _uiState.update {
+                            it.copy(
+                                accentColor = primary,
+                                accentSecondary = secondary,
+                                accentTertiary = tertiary
+                            )
+                        }
                     }
                 }
             }
