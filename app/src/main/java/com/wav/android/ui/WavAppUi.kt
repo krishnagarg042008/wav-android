@@ -75,7 +75,11 @@ import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.NorthWest
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
@@ -482,12 +486,16 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                                 onSelectMood = { viewModel.selectMood(it) },
                                 onTrackClick = { viewModel.playTrackWithRadio(it) },
                                 onPlayMoodList = { idx -> viewModel.playFromList(state.moodTracks, idx) },
+                                isPersonalized = state.isHomePersonalized,
                                 onToggleLike = { viewModel.toggleLike(it) },
                                 onAddToPlaylist = { viewModel.openPlaylistPicker(it) },
+                                onRefreshFeed = { viewModel.loadHome(shuffleSeeds = true) },
                                 onRetry = { viewModel.loadHome() }
                             )
                             AppTab.SEARCH -> SearchTabContent(
                                 query = state.searchQuery,
+                                suggestions = state.searchSuggestions,
+                                recentSearches = state.recentSearches,
                                 results = state.searchResults,
                                 loading = state.loadingSearch,
                                 currentTrackId = state.currentTrack?.id,
@@ -496,6 +504,7 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                                 bottomPadding = floatingBottomPadding,
                                 onQueryChange = { viewModel.onSearchQueryChanged(it) },
                                 onSearch = { viewModel.performSearch(it) },
+                                onRemoveRecentSearch = { viewModel.removeRecentSearch(it) },
                                 onTrackClick = { viewModel.playTrackWithRadio(it) },
                                 onToggleLike = { viewModel.toggleLike(it) },
                                 onAddToPlaylist = { viewModel.openPlaylistPicker(it) }
@@ -796,7 +805,9 @@ private fun HomeTabContent(
     onTrackClick: (Track) -> Unit,
     onPlayMoodList: (Int) -> Unit,
     onToggleLike: (Track) -> Unit,
+    isPersonalized: Boolean,
     onAddToPlaylist: (Track) -> Unit,
+    onRefreshFeed: () -> Unit,
     onRetry: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1064,16 +1075,64 @@ private fun HomeTabContent(
             }
 
             // Editorial Horizontal Shelves
-            items(shelves, key = { it.title }) { shelf ->
+            itemsIndexed(shelves, key = { _, sh -> sh.title }) { shelfIdx, shelf ->
                 Column {
-                    Text(
-                        text = shelf.title,
-                        color = Color.White,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.5).sp,
-                        modifier = Modifier.padding(horizontal = 20.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (shelfIdx == 0 && isPersonalized) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = EmeraldGlow,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = shelf.title,
+                                color = Color.White,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.5).sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (shelfIdx == 0) {
+                            Row(
+                                modifier = Modifier
+                                    .tactileClick(pressedScale = 0.90f) { onRefreshFeed() }
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .border(1.dp, GlassTopBorder, RoundedCornerShape(50))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh Mix",
+                                    tint = Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Refresh",
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -1150,6 +1209,8 @@ private fun HomeTabContent(
 @Composable
 private fun SearchTabContent(
     query: String,
+    suggestions: List<String>,
+    recentSearches: List<String>,
     results: List<Track>,
     loading: Boolean,
     currentTrackId: String?,
@@ -1158,6 +1219,7 @@ private fun SearchTabContent(
     bottomPadding: Dp,
     onQueryChange: (String) -> Unit,
     onSearch: (String?) -> Unit,
+    onRemoveRecentSearch: (String) -> Unit,
     onTrackClick: (Track) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToPlaylist: (Track) -> Unit
@@ -1228,13 +1290,136 @@ private fun SearchTabContent(
 
         when {
             loading -> SearchSkeleton()
+
+            // Live autocomplete suggestions while typing
+            query.isNotBlank() && suggestions.isNotEmpty() -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    item {
+                        Text(
+                            text = "Suggestions",
+                            color = Color.White.copy(alpha = 0.52f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
+                    items(suggestions, key = { "sug_$it" }) { sug ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .tactileClick(pressedScale = 0.97f) {
+                                    keyboard?.hide()
+                                    onSearch(sug)
+                                }
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .border(1.dp, GlassTopBorder, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = EmeraldGlow.copy(alpha = 0.85f),
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = sug,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .tactileClick(pressedScale = 0.85f) { onQueryChange(sug) }
+                                    .clip(CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.NorthWest,
+                                    contentDescription = "Fill",
+                                    tint = Color.White.copy(alpha = 0.48f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             results.isEmpty() && query.isBlank() -> {
-                // Rich Browse Moods Grid when search is empty
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (recentSearches.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "Recent Searches",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(recentSearches, key = { "rs_$it" }) { past ->
+                                    Row(
+                                        modifier = Modifier
+                                            .tactileClick(pressedScale = 0.94f) {
+                                                keyboard?.hide()
+                                                onSearch(past)
+                                            }
+                                            .clip(RoundedCornerShape(50))
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .border(1.dp, GlassTopBorder, RoundedCornerShape(50))
+                                            .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.History,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = 0.62f),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = past,
+                                            color = Color.White.copy(alpha = 0.90f),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .tactileClick(pressedScale = 0.82f) { onRemoveRecentSearch(past) }
+                                                .clip(CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Clear,
+                                                contentDescription = "Remove",
+                                                tint = Color.White.copy(alpha = 0.48f),
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                    }
+
                     item {
                         Text(
                             text = "Browse Vibes",
@@ -1284,11 +1469,13 @@ private fun SearchTabContent(
                     }
                 }
             }
+
             results.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No songs found for \"$query\"", color = Color.White.copy(alpha = 0.5f), fontSize = 13.sp)
+                    Text("No songs found for "$query"", color = Color.White.copy(alpha = 0.5f), fontSize = 13.sp)
                 }
             }
+
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),

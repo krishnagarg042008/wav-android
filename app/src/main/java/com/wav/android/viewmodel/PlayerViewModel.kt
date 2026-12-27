@@ -50,12 +50,15 @@ data class PlayerUiState(
     val activeTab: AppTab = AppTab.HOME,
     val homeShelves: List<HomeShelf> = emptyList(),
     val loadingHome: Boolean = true,
+    val isHomePersonalized: Boolean = false,
     val activeMood: String = "All",
     val moodTracks: List<Track> = emptyList(),
     val loadingMood: Boolean = false,
     val searchQuery: String = "",
     val searchResults: List<Track> = emptyList(),
     val loadingSearch: Boolean = false,
+    val searchSuggestions: List<String> = emptyList(),
+    val recentSearches: List<String> = emptyList(),
     val queue: List<Track> = emptyList(),
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
@@ -110,6 +113,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             likedTracks = LocalStore.loadLiked(application),
             playlists = LocalStore.loadPlaylists(application),
             wrapped = LocalStore.loadWrapped(application),
+            recentSearches = LocalStore.loadRecentSearches(application),
             audioLab = initialAudioLab,
             localPermissionGranted = initialLocalPerm
         )
@@ -118,6 +122,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private var controller: MediaController? = null
     private var searchJob: Job? = null
+    private var suggestJob: Job? = null
     private var moodJob: Job? = null
     private var bannerJob: Job? = null
     private var errSkipJob: Job? = null
@@ -601,12 +606,75 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---- Feed & Search ----
 
-    fun loadHome() {
+    fun loadHome(shuffleSeeds: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(loadingHome = true) }
-            val shelves = YtMusicRepository.getHomeShelves()
-            _uiState.update { it.copy(homeShelves = shelves, loadingHome = false) }
+            val s = _uiState.value
+            val (topArtists, seedTracks) = buildTasteProfile(s, shuffleSeeds)
+            val personalized = topArtists.isNotEmpty() || seedTracks.isNotEmpty()
+            val shelves = YtMusicRepository.getPersonalizedHomeShelves(topArtists, seedTracks)
+            _uiState.update {
+                it.copy(
+                    homeShelves = shelves,
+                    loadingHome = false,
+                    isHomePersonalized = personalized
+                )
+            }
         }
+    }
+
+    private fun buildTasteProfile(
+        state: PlayerUiState,
+        shuffleSeeds: Boolean
+    ): Pair<List<String>, List<Track>> {
+        val ignoredArtists = setOf("", "unknown artist", "local track", "various artists")
+        val artistScores = LinkedHashMap<String, Double>()
+
+        fun addArtistWeight(raw: String, weight: Double) {
+            val primary = raw.split(",", "&", "feat.", "ft.", "·", "•").firstOrNull()?.trim().orEmpty()
+            if (primary.lowercase() in ignoredArtists || primary.length < 2) return
+            artistScores[primary] = (artistScores[primary] ?: 0.0) + weight
+        }
+
+        // Wrapped listening time carries highest taste signal
+        state.wrapped.allTime.tracks.values.forEach { st ->
+            addArtistWeight(st.artist, st.seconds.toDouble() + st.plays * 45.0)
+        }
+        // Liked songs carry strong explicit preference
+        state.likedTracks.forEach { t ->
+            addArtistWeight(t.artist, 180.0)
+        }
+        // Recent plays capture current mood
+        state.recentTracks.take(15).forEachIndexed { idx, t ->
+            addArtistWeight(t.artist, (120 - idx * 6).coerceAtLeast(25).toDouble())
+        }
+
+        val rankedArtists = artistScores.entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(6)
+
+        val finalArtists = if (shuffleSeeds && rankedArtists.size > 2) rankedArtists.shuffled() else rankedArtists
+
+        // YouTube seed tracks (non-local) for getUpNext radio recommendations
+        val seedCandidates = mutableListOf<Track>()
+        val seenIds = HashSet<String>()
+        fun addSeed(t: Track) {
+            if (!t.isLocal && !t.id.startsWith("local_") && seenIds.add(t.id)) {
+                seedCandidates.add(t)
+            }
+        }
+        state.likedTracks.take(4).forEach(::addSeed)
+        state.recentTracks.take(6).forEach(::addSeed)
+        state.wrapped.allTime.tracks.values
+            .sortedByDescending { it.seconds }
+            .take(6)
+            .forEach { st ->
+                addSeed(Track(id = st.id, title = st.title, artist = st.artist, thumbnailUrl = st.thumbnailUrl))
+            }
+
+        val finalSeeds = if (shuffleSeeds && seedCandidates.size > 2) seedCandidates.shuffled() else seedCandidates
+        return finalArtists.take(4) to finalSeeds.take(3)
     }
 
     fun selectMood(mood: String) {
@@ -631,17 +699,60 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onSearchQueryChanged(q: String) {
+        suggestJob?.cancel()
+        if (q.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    searchQuery = q,
+                    searchSuggestions = emptyList(),
+                    searchResults = emptyList(),
+                    loadingSearch = false
+                )
+            }
+            return
+        }
         _uiState.update { it.copy(searchQuery = q) }
+        suggestJob = viewModelScope.launch {
+            delay(220L)
+            val sug = runCatching { YtMusicRepository.getSearchSuggestions(q) }.getOrDefault(emptyList())
+            if (_uiState.value.searchQuery == q) {
+                _uiState.update { it.copy(searchSuggestions = sug) }
+            }
+        }
     }
 
     fun performSearch(queryOverride: String? = null) {
         val q = (queryOverride ?: _uiState.value.searchQuery).trim()
         if (q.isEmpty()) return
+        suggestJob?.cancel()
         searchJob?.cancel()
+        saveRecentSearch(q)
         searchJob = viewModelScope.launch {
-            _uiState.update { it.copy(loadingSearch = true, searchQuery = q) }
+            _uiState.update {
+                it.copy(
+                    loadingSearch = true,
+                    searchQuery = q,
+                    searchSuggestions = emptyList()
+                )
+            }
             val results = runCatching { YtMusicRepository.searchTracks(q) }.getOrDefault(emptyList())
             _uiState.update { it.copy(searchResults = results, loadingSearch = false) }
+        }
+    }
+
+    private fun saveRecentSearch(q: String) {
+        val updated = (listOf(q) + _uiState.value.recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(10)
+        _uiState.update { it.copy(recentSearches = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.saveRecentSearches(getApplication(), updated)
+        }
+    }
+
+    fun removeRecentSearch(q: String) {
+        val updated = _uiState.value.recentSearches.filterNot { it.equals(q, ignoreCase = true) }
+        _uiState.update { it.copy(recentSearches = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.saveRecentSearches(getApplication(), updated)
         }
     }
 

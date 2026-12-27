@@ -13,6 +13,7 @@ object LocalStore {
     private const val KEY_PLAYLISTS = "user_playlists"
     private const val KEY_WRAPPED = "wrapped_stats_v1"
     private const val KEY_AUDIO_LAB = "audio_lab_v1"
+    private const val KEY_RECENT_SEARCHES = "recent_searches_v1"
 
     private const val MAX_TRACKS_ALL = 500
     private const val MAX_TRACKS_YEAR = 400
@@ -400,5 +401,26 @@ object LocalStore {
             put("preservesPitch", settings.preservesPitch)
         }
         prefs(ctx).edit().putString(KEY_AUDIO_LAB, obj.toString()).apply()
+    }
+
+    // ---- Recent Searches ----
+
+    fun loadRecentSearches(ctx: Context): List<String> {
+        val raw = prefs(ctx).getString(KEY_RECENT_SEARCHES, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val q = arr.optString(i, "").trim()
+                    if (q.isNotEmpty()) add(q)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveRecentSearches(ctx: Context, queries: List<String>) {
+        val arr = JSONArray()
+        queries.take(10).forEach { arr.put(it) }
+        prefs(ctx).edit().putString(KEY_RECENT_SEARCHES, arr.toString()).apply()
     }
 }

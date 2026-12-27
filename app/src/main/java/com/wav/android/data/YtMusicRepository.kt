@@ -64,6 +64,162 @@ object YtMusicRepository {
         }.awaitAll().filterNotNull()
     }
 
+    suspend fun getPersonalizedHomeShelves(
+        topArtists: List<String>,
+        seedTracks: List<Track>
+    ): List<HomeShelf> = coroutineScope {
+        if (topArtists.isEmpty() && seedTracks.isEmpty()) {
+            return@coroutineScope getHomeShelves()
+        }
+
+        val tasks = mutableListOf<kotlinx.coroutines.Deferred<HomeShelf?>>()
+
+        // 1. Real YT Music Up Next radio based on user's top/recent seed track
+        val seed1 = seedTracks.firstOrNull()
+        if (seed1 != null) {
+            tasks.add(async(Dispatchers.IO) {
+                val radio = runCatching { getUpNext(seed1.id, limit = 14) }.getOrDefault(emptyList())
+                val tracks = if (radio.size >= 4) radio
+                else runCatching { searchTracks("${seed1.artist} best songs", limit = 12) }.getOrDefault(emptyList())
+                if (tracks.isNotEmpty()) HomeShelf("Picked For You", tracks) else null
+            })
+        }
+
+        // 2. Top Artist deep shelf
+        val artist1 = topArtists.getOrNull(0)
+        if (!artist1.isNullOrBlank()) {
+            tasks.add(async(Dispatchers.IO) {
+                val tracks = runCatching { searchTracks("$artist1 top hits songs", limit = 12) }.getOrDefault(emptyList())
+                if (tracks.isNotEmpty()) HomeShelf("More From $artist1", tracks) else null
+            })
+        }
+
+        // 3. Second seed similarity radio OR second artist shelf
+        val seed2 = seedTracks.getOrNull(1)
+        val artist2 = topArtists.getOrNull(1)
+        if (seed2 != null) {
+            val shortTitle = if (seed2.title.length > 22) seed2.title.take(22).trimEnd() + "…" else seed2.title
+            tasks.add(async(Dispatchers.IO) {
+                val radio = runCatching { getUpNext(seed2.id, limit = 12) }.getOrDefault(emptyList())
+                if (radio.isNotEmpty()) HomeShelf("Similar To $shortTitle", radio) else null
+            })
+        } else if (!artist2.isNullOrBlank()) {
+            tasks.add(async(Dispatchers.IO) {
+                val tracks = runCatching { searchTracks("$artist2 best songs mix", limit = 12) }.getOrDefault(emptyList())
+                if (tracks.isNotEmpty()) HomeShelf("Because You Play $artist2", tracks) else null
+            })
+        }
+
+        // 4. Second/Third artist or taste-blended discovery shelf
+        val blendArtist = if (seed2 != null && !artist2.isNullOrBlank()) artist2 else topArtists.getOrNull(2)
+        if (!blendArtist.isNullOrBlank()) {
+            tasks.add(async(Dispatchers.IO) {
+                val tracks = runCatching { searchTracks("$blendArtist songs mix", limit = 12) }.getOrDefault(emptyList())
+                if (tracks.isNotEmpty()) HomeShelf("Because You Play $blendArtist", tracks) else null
+            })
+        }
+
+        // 5. Fresh discovery anchored in user's top artists
+        tasks.add(async(Dispatchers.IO) {
+            val q = if (topArtists.isNotEmpty()) {
+                "${topArtists.take(2).joinToString(" ")} new trending songs"
+            } else {
+                "top trending hindi punjabi songs 2026"
+            }
+            val tracks = runCatching { searchTracks(q, limit = 12) }.getOrDefault(emptyList())
+            if (tracks.isNotEmpty()) HomeShelf("Fresh For Your Vibe", tracks) else null
+        })
+
+        val built = tasks.awaitAll().filterNotNull().distinctBy { it.title }
+        if (built.isEmpty()) getHomeShelves() else built
+    }
+
+    suspend fun getSearchSuggestions(query: String, limit: Int = 8): List<String> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        val out = mutableListOf<String>()
+        val seen = HashSet<String>()
+
+        // 1. Primary: YouTube Music Innertube search suggestions
+        val body = JSONObject().apply {
+            put("context", webRemixContext())
+            put("input", trimmed)
+        }
+        val root = postJson(
+            url = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false",
+            body = body,
+            userAgent = WEB_REMIX_UA,
+            extraHeaders = mapOf(
+                "Origin" to "https://music.youtube.com",
+                "Referer" to "https://music.youtube.com/",
+                "X-YouTube-Client-Name" to "67",
+                "X-YouTube-Client-Version" to "1.20250101.01.00"
+            )
+        )
+        if (root != null) {
+            captureWebVisitorData(root)
+            collectSuggestionTexts(root, out, seen, limit)
+        }
+
+        // 2. Fast fallback / top-up from YouTube autocomplete
+        if (out.size < 5) {
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val req = Request.Builder()
+                .url("https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=$encoded")
+                .header("User-Agent", WEB_REMIX_UA)
+                .get()
+                .build()
+            runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val raw = resp.body?.string().orEmpty()
+                    val arr = JSONArray(raw)
+                    val items = arr.optJSONArray(1) ?: return@use
+                    for (i in 0 until items.length()) {
+                        if (out.size >= limit) break
+                        val text = items.optString(i, "").trim()
+                        if (text.isNotEmpty() && seen.add(text.lowercase())) {
+                            out.add(text)
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    private fun collectSuggestionTexts(
+        node: Any?,
+        out: MutableList<String>,
+        seen: MutableSet<String>,
+        limit: Int
+    ) {
+        if (out.size >= limit || node == null) return
+        when (node) {
+            is JSONObject -> {
+                val sugRenderer = node.optJSONObject("searchSuggestionRenderer")
+                if (sugRenderer != null) {
+                    val text = extractRunsText(sugRenderer.optJSONObject("suggestion"))
+                    if (text.isNotBlank() && seen.add(text.lowercase())) {
+                        out.add(text)
+                    }
+                    return
+                }
+                val keys = node.keys()
+                while (keys.hasNext() && out.size < limit) {
+                    collectSuggestionTexts(node.opt(keys.next()), out, seen, limit)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (out.size >= limit) break
+                    collectSuggestionTexts(node.opt(i), out, seen, limit)
+                }
+            }
+        }
+    }
+
     suspend fun searchTracks(query: String, limit: Int = 25): List<Track> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
