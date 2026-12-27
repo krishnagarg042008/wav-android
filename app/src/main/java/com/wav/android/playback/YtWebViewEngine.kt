@@ -2,6 +2,7 @@ package com.wav.android.playback
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -11,26 +12,21 @@ import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.ServerSocket
-import kotlin.concurrent.thread
 
 sealed class YtEngineEvent {
-    data object Ready : YtEngineEvent()
-    data object ApiError : YtEngineEvent()
-    data class State(val code: Int) : YtEngineEvent()
-    data class Progress(val positionMs: Long, val durationMs: Long) : YtEngineEvent()
-    data class Error(val code: Int) : YtEngineEvent()
+    data class State(val videoId: String, val state: String) : YtEngineEvent()
+    data class Progress(val videoId: String, val positionMs: Long, val durationMs: Long) : YtEngineEvent()
+    data class Ended(val videoId: String) : YtEngineEvent()
+    data class Error(val videoId: String, val message: String) : YtEngineEvent()
 }
 
 private class BackgroundWebView(context: Context) : WebView(context) {
-    // Keep Chromium media renderer alive when the screen turns off or the app is minimized
+    // Keep Chromium audio pipeline running when the screen turns off or app is backgrounded
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(View.VISIBLE)
     }
@@ -45,185 +41,207 @@ object YtWebViewEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
-    private var serverPort: Int = 0
+    private var currentVideoId: String = ""
 
     @Volatile
-    private var serverStarted = false
-
-    @Volatile
-    private var isReady = false
-
-    @Volatile
-    private var pendingVideoId: String? = null
+    private var wantPlay: Boolean = false
 
     private var webView: BackgroundWebView? = null
 
     @Volatile
     var eventListener: ((YtEngineEvent) -> Unit)? = null
 
-    private const val YT_HTML = """<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <style>
-    html,body{margin:0;padding:0;width:240px;height:240px;overflow:hidden;background:#000;}
-    #player{width:240px;height:240px;}
-  </style>
-</head>
-<body>
-  <div id="player"></div>
-  <script>
-    var player = null;
-    var ready = false;
-    var pendingId = null;
-    var progTimer = null;
-    var lastCt = -1;
-    var lastSt = -1;
+    private const val VISIBILITY_SPOOF_JS = """
+(function(){
+  if (window.__wavVisPatched) return;
+  window.__wavVisPatched = true;
+  try {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: function(){ return false; } });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: function(){ return 'visible'; } });
+    document.addEventListener('visibilitychange', function(e){ e.stopImmediatePropagation(); }, true);
+    window.addEventListener('pagehide', function(e){ e.stopImmediatePropagation(); }, true);
+    window.addEventListener('blur', function(e){ e.stopImmediatePropagation(); }, true);
+  } catch (_) {}
+})();
+"""
 
-    function sendEvent(obj) {
+    private fun buildBridgeJs(targetVideoId: String, shouldPlay: Boolean): String {
+        val safeId = JSONObject.quote(targetVideoId)
+        return """
+(function(){
+  $VISIBILITY_SPOOF_JS
+  window.__wavTargetId = $safeId;
+  window.__wavWantPlay = $shouldPlay;
+  window.__wavEndedSent = false;
+
+  if (window.__wavBridgeInstalled) {
+    if (window.__wavTick) window.__wavTick();
+    return;
+  }
+  window.__wavBridgeInstalled = true;
+
+  var lastSentState = "";
+  var lastCt = -1;
+  var playNudgeCount = 0;
+
+  function emit(obj) {
+    try {
+      if (window.WavNative && window.WavNative.onEvent) {
+        window.WavNative.onEvent(JSON.stringify(obj));
+      }
+    } catch (_) {}
+  }
+
+  function getVideo() {
+    return document.querySelector('video.html5-main-video') || document.querySelector('video');
+  }
+
+  function isAdActive() {
+    return Boolean(
+      document.querySelector('.ad-showing, .ad-interrupting, .ytp-ad-player-overlay, .ytp-ad-player-overlay-layout')
+    );
+  }
+
+  function getPageVideoId() {
+    try {
+      var u = new URL(window.location.href);
+      return u.searchParams.get('v') || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function setState(st) {
+    if (st === lastSentState) return;
+    lastSentState = st;
+    emit({ type: "state", videoId: window.__wavTargetId || "", state: st });
+  }
+
+  window.__wavCmd = function(d) {
+    if (!d || !d.cmd) return;
+    var v = getVideo();
+    if (d.cmd === "play") {
+      window.__wavWantPlay = true;
+      if (v) {
+        try { v.muted = false; v.volume = 1; } catch (_) {}
+        try { v.play().catch(function(){}); } catch (_) {}
+      }
+      var btn = document.querySelector('.ytp-large-play-button, button[aria-label="Play"]');
+      if (btn) { try { btn.click(); } catch (_) {} }
+    } else if (d.cmd === "pause") {
+      window.__wavWantPlay = false;
+      if (v) { try { v.pause(); } catch (_) {} }
+      setState("paused");
+    } else if (d.cmd === "seek") {
+      var t = Number(d.time) || 0;
+      if (v && isFinite(t) && t >= 0) {
+        try { v.currentTime = t; } catch (_) {}
+      }
+    }
+  };
+
+  window.__wavTick = function() {
+    var targetId = window.__wavTargetId || "";
+    if (!targetId) return;
+
+    var pageId = getPageVideoId();
+    if (pageId && pageId !== targetId) return;
+
+    // Lower video quality on movie_player if exposed to save bandwidth & battery
+    try {
+      var mp = document.getElementById('movie_player');
+      if (mp && mp.setPlaybackQualityRange && !window.__wavQualSetFor) {
+        mp.setPlaybackQualityRange('tiny', 'small');
+        window.__wavQualSetFor = targetId;
+      }
+    } catch (_) {}
+
+    var v = getVideo();
+    if (!v) {
+      setState("buffering");
+      return;
+    }
+
+    // Handle pre-roll ads silently
+    if (isAdActive()) {
+      setState("buffering");
       try {
-        if (window.WavNative && window.WavNative.onEvent) {
-          window.WavNative.onEvent(JSON.stringify(obj));
+        v.muted = true;
+        if (isFinite(v.duration) && v.duration > 0) {
+          v.playbackRate = 8;
         }
-      } catch (e) {}
+        var skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+        if (skipBtn) skipBtn.click();
+      } catch (_) {}
+      return;
     }
 
-    function startPolling() {
-      if (progTimer) clearInterval(progTimer);
-      progTimer = setInterval(function () {
-        if (!ready || !player || !player.getCurrentTime) return;
-        try {
-          var st = player.getPlayerState ? player.getPlayerState() : -1;
-          if (st !== 1 && st !== 2 && st !== 3) return;
-          var ct = player.getCurrentTime() || 0;
-          var dur = player.getDuration() || 0;
-          if (st !== 1 && Math.abs(ct - lastCt) < 0.08 && st === lastSt) return;
-          if (Math.abs(ct - lastCt) < 0.06 && st === lastSt) return;
-          lastCt = ct;
-          lastSt = st;
-          sendEvent({ type: "progress", currentTime: ct, duration: dur });
-        } catch (e) {}
-      }, 400);
-    }
+    try {
+      if (v.playbackRate !== 1) v.playbackRate = 1;
+    } catch (_) {}
 
-    window.__wavCmd = function (d) {
-      if (!d || !d.cmd) return;
-      if (d.cmd === "load" && d.videoId) {
-        lastCt = -1;
-        lastSt = -1;
-        if (ready && player && player.loadVideoById) {
-          try { player.unMute(); player.setVolume(100); } catch (_) {}
-          player.loadVideoById({ videoId: d.videoId, suggestedQuality: "small" });
-        } else {
-          pendingId = d.videoId;
-        }
-      } else if (d.cmd === "play") {
-        if (ready && player && player.playVideo) {
-          try { player.unMute(); player.setVolume(100); } catch (_) {}
-          player.playVideo();
-        }
-      } else if (d.cmd === "pause") {
-        if (ready && player && player.pauseVideo) {
-          player.pauseVideo();
-        }
-      } else if (d.cmd === "seek") {
-        if (ready && player && player.seekTo) {
-          player.seekTo(Number(d.time) || 0, true);
+    // Dismiss unmute overlay or auto-start playback when desired
+    if (window.__wavWantPlay) {
+      try {
+        if (v.muted) v.muted = false;
+        if (v.volume < 0.99) v.volume = 1;
+      } catch (_) {}
+      var unmuteBtn = document.querySelector('.ytp-unmute');
+      if (unmuteBtn) { try { unmuteBtn.click(); } catch (_) {} }
+
+      if (v.paused && !v.ended && playNudgeCount < 25) {
+        playNudgeCount++;
+        try { v.play().catch(function(){}); } catch (_) {}
+        var playBtn = document.querySelector('.ytp-large-play-button, .ytm-custom-control-play-pause-button, button[aria-label="Play"]');
+        if (playBtn && playNudgeCount % 3 === 1) {
+          try { playBtn.click(); } catch (_) {}
         }
       }
-    };
+    }
 
-    window.onYouTubeIframeAPIReady = function () {
-      player = new YT.Player("player", {
-        height: "240",
-        width: "240",
-        playerVars: {
-          autoplay: 1,
-          controls: 0,
-          modestbranding: 1,
-          playsinline: 1,
-          rel: 0,
-          enablejsapi: 1,
-          iv_load_policy: 3,
-          cc_load_policy: 0,
-          fs: 0,
-          disablekb: 1,
-          origin: window.location.origin
-        },
-        events: {
-          onReady: function (e) {
-            ready = true;
-            try { e.target.unMute(); e.target.setVolume(100); } catch (_) {}
-            startPolling();
-            sendEvent({ type: "ready" });
-            if (pendingId) {
-              var id = pendingId;
-              pendingId = null;
-              e.target.loadVideoById({ videoId: id, suggestedQuality: "small" });
-            }
-          },
-          onStateChange: function (e) {
-            if (e.data === 1 || e.data === 3) {
-              try { e.target.setPlaybackQuality && e.target.setPlaybackQuality("small"); } catch (_) {}
-            }
-            sendEvent({ type: "state", state: e.data });
-          },
-          onError: function (e) {
-            sendEvent({ type: "error", code: e.data });
-          }
-        }
+    var dur = Number(v.duration);
+    var ct = Number(v.currentTime);
+    var validDur = isFinite(dur) && dur > 1;
+    var validCt = isFinite(ct) && ct >= 0;
+
+    // Detect clean track end before YouTube's own autoplay navigates away
+    if (!window.__wavEndedSent && (v.ended || (validDur && validCt && ct >= dur - 0.45 && dur > 6))) {
+      window.__wavEndedSent = true;
+      window.__wavWantPlay = false;
+      try { v.pause(); } catch (_) {}
+      emit({ type: "ended", videoId: targetId });
+      return;
+    }
+
+    if (v.error) {
+      emit({ type: "error", videoId: targetId, message: "Media error " + v.error.code });
+      return;
+    }
+
+    if (!v.paused && v.readyState >= 3) {
+      playNudgeCount = 0;
+      setState("playing");
+    } else if (window.__wavWantPlay && (v.readyState < 3 || v.paused)) {
+      setState("buffering");
+    } else if (v.paused) {
+      setState("paused");
+    }
+
+    if (validCt && (Math.abs(ct - lastCt) >= 0.1 || validDur)) {
+      lastCt = ct;
+      emit({
+        type: "progress",
+        videoId: targetId,
+        currentTime: ct,
+        duration: validDur ? dur : 0
       });
-    };
+    }
+  };
 
-    var tag = document.createElement("script");
-    tag.src = "https://www.youtube.com/iframe_api";
-    tag.onerror = function () {
-      sendEvent({ type: "api_error" });
-    };
-    document.head.appendChild(tag);
-  </script>
-</body>
-</html>"""
-
-    private fun ensureLocalServer(): Int {
-        if (serverStarted && serverPort > 0) return serverPort
-        synchronized(this) {
-            if (serverStarted && serverPort > 0) return serverPort
-            val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-            serverPort = socket.localPort
-            serverStarted = true
-            val htmlBytes = YT_HTML.toByteArray(Charsets.UTF_8)
-
-            thread(name = "wav-yt-local-server", isDaemon = true) {
-                while (true) {
-                    runCatching {
-                        socket.accept().use { client ->
-                            client.soTimeout = 3000
-                            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-                            // Consume HTTP request headers
-                            while (true) {
-                                val line = reader.readLine()
-                                if (line.isNullOrEmpty()) break
-                            }
-                            val header = buildString {
-                                append("HTTP/1.1 200 OK\r\n")
-                                append("Content-Type: text/html; charset=utf-8\r\n")
-                                append("Content-Length: ${htmlBytes.size}\r\n")
-                                append("Cache-Control: no-store\r\n")
-                                append("Connection: close\r\n\r\n")
-                            }.toByteArray(Charsets.UTF_8)
-                            val out = client.getOutputStream()
-                            out.write(header)
-                            out.write(htmlBytes)
-                            out.flush()
-                        }
-                    }
-                }
-            }
-            return serverPort
-        }
+  setInterval(window.__wavTick, 380);
+  window.__wavTick();
+})();
+"""
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -234,24 +252,56 @@ object YtWebViewEngine {
             return existing
         }
 
-        val port = ensureLocalServer()
         val wv = BackgroundWebView(appContext.applicationContext).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
 
-            // Present as standard Android Chrome instead of embedded WebView (; wv)
+            // Clean Android Chrome mobile User-Agent (removes "; wv)" marker)
             val baseUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }.getOrDefault("")
-            if (baseUa.isNotBlank()) {
-                settings.userAgentString = baseUa.replace("; wv)", ")")
+            settings.userAgentString = if (baseUa.isNotBlank()) {
+                baseUa.replace("; wv)", ")")
+            } else {
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             }
 
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return true
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    // Never allow YouTube to bounce out to the external YouTube app or Play Store
+                    if (scheme != "https" && scheme != "http") return true
+                    val host = uri.host?.lowercase().orEmpty()
+                    val allowed = host.endsWith("youtube.com") ||
+                        host.endsWith("youtu.be") ||
+                        host.endsWith("google.com")
+                    return !allowed
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    view?.evaluateJavascript(VISIBILITY_SPOOF_JS, null)
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val target = currentVideoId
+                    if (target.isNotBlank()) {
+                        view?.evaluateJavascript(buildBridgeJs(target, wantPlay), null)
+                    }
+                }
+            }
+
             webChromeClient = object : WebChromeClient() {
                 override fun onJsAlert(v: WebView?, url: String?, msg: String?, r: JsResult?): Boolean {
                     r?.cancel()
@@ -276,36 +326,29 @@ object YtWebViewEngine {
         }
 
         webView = wv
-        wv.loadUrl("http://127.0.0.1:$port/")
+        // Pre-warm YouTube mobile origin
+        if (currentVideoId.isNotBlank()) {
+            wv.loadUrl("https://m.youtube.com/watch?v=$currentVideoId")
+        } else {
+            wv.loadUrl("https://m.youtube.com/")
+        }
         return wv
     }
 
     private fun handleJsEvent(rawJson: String) {
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
+        val vid = obj.optString("videoId", "")
+        if (vid.isNotBlank() && vid != currentVideoId) return
+
         val event: YtEngineEvent = when (obj.optString("type")) {
-            "ready" -> {
-                isReady = true
-                val pending = pendingVideoId
-                if (pending != null) {
-                    pendingVideoId = null
-                    sendCommand(JSONObject().apply {
-                        put("cmd", "load")
-                        put("videoId", pending)
-                    })
-                }
-                YtEngineEvent.Ready
-            }
-            "api_error" -> {
-                isReady = false
-                YtEngineEvent.ApiError
-            }
-            "state" -> YtEngineEvent.State(obj.optInt("state", -1))
+            "state" -> YtEngineEvent.State(vid, obj.optString("state", ""))
             "progress" -> {
                 val posMs = (obj.optDouble("currentTime", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
                 val durMs = (obj.optDouble("duration", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
-                YtEngineEvent.Progress(posMs, durMs)
+                YtEngineEvent.Progress(vid, posMs, durMs)
             }
-            "error" -> YtEngineEvent.Error(obj.optInt("code", -1))
+            "ended" -> YtEngineEvent.Ended(vid)
+            "error" -> YtEngineEvent.Error(vid, obj.optString("message", "Playback error"))
             else -> return
         }
         mainHandler.post { eventListener?.invoke(event) }
@@ -319,20 +362,20 @@ object YtWebViewEngine {
     }
 
     fun load(videoId: String) {
-        if (!isReady) {
-            pendingVideoId = videoId
+        currentVideoId = videoId
+        wantPlay = true
+        mainHandler.post {
+            webView?.loadUrl("https://m.youtube.com/watch?v=$videoId")
         }
-        sendCommand(JSONObject().apply {
-            put("cmd", "load")
-            put("videoId", videoId)
-        })
     }
 
     fun play() {
+        wantPlay = true
         sendCommand(JSONObject().apply { put("cmd", "play") })
     }
 
     fun pause() {
+        wantPlay = false
         sendCommand(JSONObject().apply { put("cmd", "pause") })
     }
 
@@ -341,13 +384,5 @@ object YtWebViewEngine {
             put("cmd", "seek")
             put("time", ms.coerceAtLeast(0L) / 1000.0)
         })
-    }
-
-    fun reload() {
-        isReady = false
-        mainHandler.post {
-            val port = ensureLocalServer()
-            webView?.loadUrl("http://127.0.0.1:$port/")
-        }
     }
 }

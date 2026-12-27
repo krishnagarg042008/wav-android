@@ -71,7 +71,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.viewinterop.AndroidView
 import com.wav.android.playback.YtWebViewEngine
@@ -117,23 +116,23 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
         viewModel.setPlayerExpanded(false)
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianBg)
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(primaryGlow, secondaryGlow, ObsidianBg)
-                )
-            )
-    ) {
-        // Hidden 1dp YT IFrame engine host (attached to real window, survives screen-off via BackgroundWebView)
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Real 320x200dp YouTube watch engine placed behind the opaque UI (invisible & non-touchable)
         AndroidView(
             factory = { ctx -> YtWebViewEngine.getOrCreateWebView(ctx.applicationContext) },
-            modifier = Modifier
-                .size(1.dp)
-                .alpha(0.01f)
+            modifier = Modifier.size(width = 320.dp, height = 200.dp)
         )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ObsidianBg)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(primaryGlow, secondaryGlow, ObsidianBg)
+                    )
+                )
+        ) {
 
         Column(
             modifier = Modifier
@@ -278,6 +277,7 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                 onToggleQueue = { viewModel.toggleQueue() },
                 onJumpQueue = { viewModel.jumpToQueueIndex(it) }
             )
+        }
         }
     }
 }

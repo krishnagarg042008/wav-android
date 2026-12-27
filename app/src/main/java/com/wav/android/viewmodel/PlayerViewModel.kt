@@ -102,46 +102,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleYtEvent(ev: YtEngineEvent) {
+        val activeId = _uiState.value.currentTrack?.id.orEmpty()
         when (ev) {
-            is YtEngineEvent.Ready -> {
-                _uiState.value.currentTrack?.let { cur ->
-                    if (_uiState.value.isBuffering) {
-                        YtWebViewEngine.load(cur.id)
-                    }
-                }
-            }
-            is YtEngineEvent.ApiError -> {
-                _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
-                showBanner("YouTube player offline — check internet & tap Play")
-                publishSessionNow()
-            }
             is YtEngineEvent.State -> {
-                when (ev.code) {
-                    1 -> { // PLAYING
+                if (ev.videoId.isNotBlank() && ev.videoId != activeId) return
+                when (ev.state) {
+                    "playing" -> {
                         errSkipJob?.cancel()
                         consecutiveErrors = 0
                         _uiState.update { it.copy(isBuffering = false, isPlaying = true) }
                         publishSessionNow()
                     }
-                    3 -> { // BUFFERING
+                    "buffering" -> {
                         _uiState.update { it.copy(isBuffering = true) }
                         publishSessionNow()
                     }
-                    2 -> { // PAUSED
+                    "paused" -> {
                         _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
                         publishSessionNow()
-                    }
-                    0 -> { // ENDED
-                        _uiState.update { it.copy(isBuffering = false) }
-                        val now = System.currentTimeMillis()
-                        if (now - lastAdvanceAtMs > 1500L) {
-                            lastAdvanceAtMs = now
-                            handleTrackEnded()
-                        }
                     }
                 }
             }
             is YtEngineEvent.Progress -> {
+                if (ev.videoId.isNotBlank() && ev.videoId != activeId) return
                 _uiState.update {
                     it.copy(
                         positionMs = ev.positionMs,
@@ -154,17 +137,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     publishSessionNow()
                 }
             }
+            is YtEngineEvent.Ended -> {
+                if (ev.videoId.isNotBlank() && ev.videoId != activeId) return
+                _uiState.update { it.copy(isBuffering = false) }
+                val now = System.currentTimeMillis()
+                if (now - lastAdvanceAtMs > 1800L) {
+                    lastAdvanceAtMs = now
+                    handleTrackEnded()
+                }
+            }
             is YtEngineEvent.Error -> {
+                if (ev.videoId.isNotBlank() && ev.videoId != activeId) return
                 consecutiveErrors += 1
                 _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
                 publishSessionNow()
                 errSkipJob?.cancel()
                 if (consecutiveErrors >= 3) {
-                    showBanner("Track restricted (YT ${ev.code}) — try another version")
+                    showBanner("${ev.message} — tap Play to retry")
                 } else {
-                    showBanner("Track restricted (YT ${ev.code}) — skipping to next...")
+                    showBanner("${ev.message} — skipping to next...")
                     errSkipJob = viewModelScope.launch {
-                        delay(900)
+                        delay(1000)
                         playNext(manual = false)
                     }
                 }
