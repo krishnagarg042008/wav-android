@@ -1,5 +1,7 @@
 package com.wav.android.ui
 
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
@@ -38,6 +40,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -72,6 +75,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -95,16 +100,19 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.StayCurrentLandscape
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -130,6 +138,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
@@ -153,6 +163,7 @@ import com.wav.android.data.Track
 import com.wav.android.playback.YtWebViewEngine
 import com.wav.android.viewmodel.PlayerUiState
 import com.wav.android.viewmodel.PlayerViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlin.math.abs
@@ -164,7 +175,7 @@ internal val GlassTopBorder = Brush.verticalGradient(
     listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.05f))
 )
 internal val EmeraldGlow = Color(0xFF6EE7B7)
-private val HeartRed = Color(0xFFFB7185)
+internal val HeartRed = Color(0xFFFB7185)
 
 private enum class PlayerStage { SONG, LYRICS, QUEUE }
 
@@ -313,8 +324,39 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
     val sheetOpen = state.playerExpanded && state.currentTrack != null
     val floatingBottomPadding = if (state.currentTrack != null) 168.dp else 96.dp
 
-    BackHandler(enabled = state.showAudioLab || state.playerExpanded) {
+    val context = LocalContext.current
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var manualStandBy by remember { mutableStateOf(false) }
+    var dismissedAutoStandBy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isLandscape) {
+        if (!isLandscape) dismissedAutoStandBy = false
+    }
+
+    DisposableEffect(manualStandBy) {
+        val act = context.findActivity()
+        if (manualStandBy) {
+            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        onDispose {
+            if (manualStandBy) {
+                act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
+
+    val standByVisible = state.currentTrack != null &&
+        !state.showAudioLab &&
+        (manualStandBy || (isLandscape && !dismissedAutoStandBy))
+
+    fun exitStandBy() {
+        manualStandBy = false
+        if (isLandscape) dismissedAutoStandBy = true
+    }
+
+    BackHandler(enabled = standByVisible || state.showAudioLab || state.playerExpanded) {
         when {
+            standByVisible -> exitStandBy()
             state.showAudioLab -> viewModel.setShowAudioLab(false)
             state.showLyrics || state.showQueue -> viewModel.setSheetStage(lyrics = false, queue = false)
             else -> viewModel.setPlayerExpanded(false)
@@ -613,10 +655,35 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                 onToggleLike = { state.currentTrack?.let { viewModel.toggleLike(it) } },
                 onOpenPlaylistPicker = { state.currentTrack?.let { viewModel.openPlaylistPicker(it) } },
                 onOpenAudioLab = { viewModel.setShowAudioLab(true) },
+                onEnterStandBy = {
+                    dismissedAutoStandBy = false
+                    manualStandBy = true
+                },
                 onSelectStage = { lyrics, queue -> viewModel.setSheetStage(lyrics, queue) },
                 onJumpQueue = { viewModel.jumpToQueueIndex(it) },
                 onNudgeLyricsOffset = { viewModel.nudgeLyricsOffset(it) },
                 onResetLyricsOffset = { viewModel.resetLyricsOffset() }
+            )
+        }
+
+        // Desk / Bedside StandBy Landscape Mode
+        AnimatedVisibility(
+            visible = standByVisible,
+            enter = fadeIn(tween(260, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(200, easing = FastOutSlowInEasing))
+        ) {
+            StandByScreen(
+                state = state,
+                isLiked = state.currentTrack?.id?.let { it in likedIds } == true,
+                positionState = smoothPositionState,
+                primaryColor = primaryColor,
+                secondaryColor = secondaryColor,
+                onExit = { exitStandBy() },
+                onTogglePlay = { viewModel.togglePlayPause() },
+                onNext = { viewModel.playNext() },
+                onPrev = { viewModel.playPrevious() },
+                onSeek = { viewModel.seekTo(it) },
+                onToggleLike = { state.currentTrack?.let { viewModel.toggleLike(it) } }
             )
         }
 
@@ -1909,6 +1976,7 @@ private fun NowPlayingSheet(
     onToggleLike: () -> Unit,
     onOpenPlaylistPicker: () -> Unit,
     onOpenAudioLab: () -> Unit,
+    onEnterStandBy: () -> Unit,
     onSelectStage: (lyrics: Boolean, queue: Boolean) -> Unit,
     onJumpQueue: (Int) -> Unit,
     onNudgeLyricsOffset: (Long) -> Unit,
@@ -2177,9 +2245,31 @@ private fun NowPlayingSheet(
                         )
                         PlayerStage.QUEUE -> QueueStage(state = state, onJump = onJumpQueue)
                         PlayerStage.SONG -> {
+                            val tiltState = rememberTiltState(enabled = true)
+                            var artWidthPx by remember { mutableFloatStateOf(1f) }
+                            var seekDir by remember { mutableIntStateOf(0) } // -1 rewind, +1 forward
+                            var seekToken by remember { mutableIntStateOf(0) }
+                            var heartVisible by remember { mutableStateOf(false) }
+                            var heartToken by remember { mutableIntStateOf(0) }
+
+                            LaunchedEffect(seekToken) {
+                                if (seekToken > 0) {
+                                    delay(540L)
+                                    seekDir = 0
+                                }
+                            }
+                            LaunchedEffect(heartToken) {
+                                if (heartToken > 0) {
+                                    heartVisible = true
+                                    delay(620L)
+                                    heartVisible = false
+                                }
+                            }
+
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .onSizeChanged { artWidthPx = it.width.toFloat().coerceAtLeast(1f) }
                                     .pointerInput(track.id) {
                                         detectHorizontalDragGestures(
                                             onDragEnd = {
@@ -2208,6 +2298,33 @@ private fun NowPlayingSheet(
                                                 }
                                             }
                                         )
+                                    }
+                                    .pointerInput(track.id, state.durationMs) {
+                                        detectTapGestures(
+                                            onDoubleTap = { tapOffset ->
+                                                val relX = tapOffset.x / artWidthPx
+                                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                                when {
+                                                    relX < 0.34f -> {
+                                                        val target = (positionState.value - 10_000L).coerceAtLeast(0L)
+                                                        onSeek(target)
+                                                        seekDir = -1
+                                                        seekToken++
+                                                    }
+                                                    relX > 0.66f -> {
+                                                        val cap = if (state.durationMs > 0L) state.durationMs else positionState.value + 10_000L
+                                                        val target = (positionState.value + 10_000L).coerceAtMost(cap)
+                                                        onSeek(target)
+                                                        seekDir = 1
+                                                        seekToken++
+                                                    }
+                                                    else -> {
+                                                        onToggleLike()
+                                                        heartToken++
+                                                    }
+                                                }
+                                            }
+                                        )
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -2230,7 +2347,7 @@ private fun NowPlayingSheet(
                                                 scaleX = s
                                                 scaleY = s
                                             }
-                                            .clip(RoundedCornerShape(28.dp))
+                                            .luxuryTiltAndShine(tiltState = tiltState, cornerRadius = 28.dp, maxTiltDeg = 8.5f)
                                             .background(GlassCard)
                                             .border(1.dp, GlassTopBorder, RoundedCornerShape(28.dp)),
                                         contentAlignment = Alignment.Center
@@ -2248,6 +2365,73 @@ private fun NowPlayingSheet(
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier.fillMaxSize()
                                             )
+                                        }
+
+                                        // Double-Tap -10s Left Ripple Pill
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visible = seekDir == -1,
+                                            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.78f, animationSpec = spring(dampingRatio = 0.7f)),
+                                            exit = fadeOut(tween(240)) + scaleOut(targetScale = 1.08f),
+                                            modifier = Modifier
+                                                .align(Alignment.CenterStart)
+                                                .padding(start = 24.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(20.dp))
+                                                    .background(Color(0xB80A0A12))
+                                                    .border(1.dp, GlassTopBorder, RoundedCornerShape(20.dp))
+                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                Icon(Icons.Rounded.FastRewind, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                                                Text("-10s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                                            }
+                                        }
+
+                                        // Double-Tap +10s Right Ripple Pill
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visible = seekDir == 1,
+                                            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.78f, animationSpec = spring(dampingRatio = 0.7f)),
+                                            exit = fadeOut(tween(240)) + scaleOut(targetScale = 1.08f),
+                                            modifier = Modifier
+                                                .align(Alignment.CenterEnd)
+                                                .padding(end = 24.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(20.dp))
+                                                    .background(Color(0xB80A0A12))
+                                                    .border(1.dp, GlassTopBorder, RoundedCornerShape(20.dp))
+                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                Icon(Icons.Rounded.FastForward, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                                                Text("+10s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                                            }
+                                        }
+
+                                        // Double-Tap Center Heart Burst
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visible = heartVisible,
+                                            enter = fadeIn(tween(110)) + scaleIn(initialScale = 0.55f, animationSpec = spring(dampingRatio = 0.55f, stiffness = 420f)),
+                                            exit = fadeOut(tween(260)) + scaleOut(targetScale = 1.25f)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(86.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xB80A0A12))
+                                                    .border(1.dp, HeartRed.copy(alpha = 0.55f), CircleShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Favorite,
+                                                    contentDescription = null,
+                                                    tint = HeartRed,
+                                                    modifier = Modifier.size(46.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -2322,10 +2506,12 @@ private fun NowPlayingSheet(
                 }
             }
 
-            // Scoped Smooth Pill Seekbar
-            WavSeekBar(
+            // Sculpted 48-Bar Acoustic Waveform Seekbar
+            WavWaveformSeekBar(
+                trackId = track.id,
                 positionState = positionState,
                 durationMs = state.durationMs,
+                accentColor = primaryColor,
                 onSeek = onSeek
             )
 
@@ -2459,7 +2645,7 @@ private fun NowPlayingSheet(
 
             Spacer(Modifier.height(14.dp))
 
-            // Apple Music Bottom Glass Action Bar (Lyrics · Audio Lab · Queue)
+            // Bottom Glass Action Bar (Lyrics · EQ · StandBy · Queue)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2467,7 +2653,7 @@ private fun NowPlayingSheet(
                     .clip(RoundedCornerShape(50))
                     .background(Color.White.copy(alpha = 0.08f))
                     .border(1.dp, GlassTopBorder, RoundedCornerShape(50))
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                    .padding(horizontal = 4.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2483,10 +2669,17 @@ private fun NowPlayingSheet(
                 )
                 SheetFooterAction(
                     icon = Icons.Rounded.Tune,
-                    label = if (state.audioLab.enabled) state.audioLab.presetName else "Audio Lab",
+                    label = if (state.audioLab.enabled) "EQ On" else "EQ",
                     active = state.isAudioLabActive,
                     accent = EmeraldGlow,
                     onClick = onOpenAudioLab
+                )
+                SheetFooterAction(
+                    icon = Icons.Rounded.StayCurrentLandscape,
+                    label = "StandBy",
+                    active = false,
+                    accent = EmeraldGlow,
+                    onClick = onEnterStandBy
                 )
                 SheetFooterAction(
                     icon = Icons.Rounded.QueueMusic,
@@ -2521,7 +2714,7 @@ private fun SheetFooterAction(
             .tactileClick(pressedScale = 0.92f) { onClick() }
             .clip(RoundedCornerShape(50))
             .background(bg)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -2538,95 +2731,6 @@ private fun SheetFooterAction(
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )
-    }
-}
-
-@Composable
-private fun WavSeekBar(
-    positionState: State<Long>,
-    durationMs: Long,
-    onSeek: (Long) -> Unit
-) {
-    val maxMs = durationMs.coerceAtLeast(1_000L)
-    var dragging by remember { mutableStateOf(false) }
-    var dragPosMs by remember { mutableLongStateOf(0L) }
-    var barWidthPx by remember { mutableFloatStateOf(1f) }
-
-    val displayMs = if (dragging) dragPosMs else positionState.value
-    val fraction = (displayMs.toFloat() / maxMs.toFloat()).coerceIn(0f, 1f)
-    val trackHeight by animateDpAsState(
-        targetValue = if (dragging) 9.dp else 5.dp,
-        animationSpec = tween(140),
-        label = "seekHeight"
-    )
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(28.dp)
-                .onSizeChanged { barWidthPx = it.width.toFloat().coerceAtLeast(1f) }
-                .pointerInput(maxMs) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        dragging = true
-                        var curX = down.position.x.coerceIn(0f, barWidthPx)
-                        dragPosMs = ((curX / barWidthPx) * maxMs).toLong()
-                        down.consume()
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!ch.pressed) {
-                                onSeek(dragPosMs)
-                                dragging = false
-                                break
-                            }
-                            curX = ch.position.x.coerceIn(0f, barWidthPx)
-                            dragPosMs = ((curX / barWidthPx) * maxMs).toLong()
-                            ch.consume()
-                        }
-                    }
-                },
-            contentAlignment = Alignment.CenterStart
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(trackHeight)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color.White.copy(alpha = 0.22f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(fraction)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color.White.copy(alpha = 0.85f), Color.White)
-                            )
-                        )
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = formatMs(displayMs),
-                color = Color.White.copy(alpha = 0.65f),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = formatMs(durationMs),
-                color = Color.White.copy(alpha = 0.65f),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
     }
 }
 
@@ -2901,7 +3005,7 @@ private fun QueueStage(
     }
 }
 
-private fun formatMs(ms: Long): String {
+internal fun formatMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
     val mins = totalSec / 60L
     val secs = totalSec % 60L
