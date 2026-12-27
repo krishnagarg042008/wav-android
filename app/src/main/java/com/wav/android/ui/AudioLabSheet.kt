@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -171,7 +172,21 @@ internal fun AudioLabOverlay(
                             Switch(
                                 checked = settings.enabled,
                                 onCheckedChange = { checked ->
-                                    onUpdateSettings { it.copy(enabled = checked) }
+                                    if (checked) {
+                                        onUpdateSettings { it.copy(enabled = true) }
+                                    } else {
+                                        onUpdateSettings {
+                                            AudioLabSettings(
+                                                enabled = false,
+                                                presetName = "Flat",
+                                                bandsDb = listOf(0f, 0f, 0f, 0f, 0f),
+                                                bassBoost = 0f,
+                                                loudnessEnabled = false,
+                                                speed = 1.0f,
+                                                preservesPitch = true
+                                            )
+                                        }
+                                    }
                                 },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Color.Black,
@@ -216,6 +231,7 @@ internal fun AudioLabOverlay(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .alpha(if (settings.enabled) 1f else 0.56f)
                             .clip(RoundedCornerShape(22.dp))
                             .background(Color.White.copy(alpha = 0.06f))
                             .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
@@ -366,6 +382,7 @@ internal fun AudioLabOverlay(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .alpha(if (settings.enabled) 1f else 0.56f)
                             .clip(RoundedCornerShape(22.dp))
                             .background(Color.White.copy(alpha = 0.06f))
                             .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
@@ -406,7 +423,13 @@ internal fun AudioLabOverlay(
                                     modifier = Modifier
                                         .weight(1f)
                                         .tactileClick(pressedScale = 0.94f) {
-                                            onUpdateSettings { it.copy(speed = spd) }
+                                            onUpdateSettings {
+                                                it.copy(
+                                                    enabled = if (spd != 1.0f) true else it.enabled,
+                                                    presetName = if (spd != 1.0f) "Custom" else it.presetName,
+                                                    speed = spd
+                                                )
+                                            }
                                         }
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(if (active) Color.White else Color.White.copy(alpha = 0.08f))
@@ -429,7 +452,13 @@ internal fun AudioLabOverlay(
                             value = settings.speed,
                             onValueChange = { v ->
                                 val snapped = (v * 20f).roundToInt() / 20f
-                                onUpdateSettings { it.copy(speed = snapped) }
+                                onUpdateSettings {
+                                    it.copy(
+                                        enabled = true,
+                                        presetName = "Custom",
+                                        speed = snapped
+                                    )
+                                }
                             },
                             valueRange = 0.75f..1.50f,
                             colors = SliderDefaults.colors(
@@ -455,7 +484,13 @@ internal fun AudioLabOverlay(
                             Switch(
                                 checked = !settings.preservesPitch,
                                 onCheckedChange = { tape ->
-                                    onUpdateSettings { it.copy(preservesPitch = !tape) }
+                                    onUpdateSettings {
+                                        it.copy(
+                                            enabled = if (tape) true else it.enabled,
+                                            presetName = if (tape) "Custom" else it.presetName,
+                                            preservesPitch = !tape
+                                        )
+                                    }
                                 },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Color.Black,

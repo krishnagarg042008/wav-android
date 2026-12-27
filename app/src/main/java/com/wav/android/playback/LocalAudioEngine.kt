@@ -194,8 +194,8 @@ object LocalAudioEngine {
     }
 
     private fun applyPlaybackParams(p: ExoPlayer, s: AudioLabSettings) {
-        val spd = s.speed.coerceIn(0.75f, 1.50f)
-        val pitch = if (s.preservesPitch) 1.0f else spd
+        val spd = if (s.enabled) s.speed.coerceIn(0.75f, 1.50f) else 1.0f
+        val pitch = if (s.enabled && !s.preservesPitch) spd else 1.0f
         runCatching {
             p.playbackParameters = PlaybackParameters(spd, pitch)
         }
@@ -222,6 +222,9 @@ object LocalAudioEngine {
                 val minMb = range.getOrElse(0) { (-1200).toShort() }.toInt()
                 val maxMb = range.getOrElse(1) { (1200).toShort() }.toInt()
                 val numBands = eq.numberOfBands.toInt()
+                if (!s.enabled) {
+                    for (b in 0 until numBands) eq.setBandLevel(b.toShort(), 0.toShort())
+                }
                 eq.enabled = s.enabled
                 if (s.enabled) {
                     for (b in 0 until numBands) {
@@ -248,10 +251,10 @@ object LocalAudioEngine {
         bassBoost?.let { bb ->
             runCatching {
                 val active = s.enabled && s.bassBoost > 0.5f
-                bb.enabled = active
-                if (active && bb.strengthSupported) {
-                    bb.setStrength((s.bassBoost * 10f).roundToInt().coerceIn(0, 1000).toShort())
+                if (bb.strengthSupported) {
+                    bb.setStrength(if (active) (s.bassBoost * 10f).roundToInt().coerceIn(0, 1000).toShort() else 0.toShort())
                 }
+                bb.enabled = active
             }
         }
 

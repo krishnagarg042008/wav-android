@@ -93,7 +93,7 @@ data class PlayerUiState(
         get() = sleepAfterCurrentTrack || sleepTimerEndAtMs > 0L
 
     val isAudioLabActive: Boolean
-        get() = audioLab.enabled || audioLab.speed != 1.0f || isSleepTimerActive
+        get() = audioLab.enabled || isSleepTimerActive
 }
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {

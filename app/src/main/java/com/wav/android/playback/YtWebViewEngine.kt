@@ -200,22 +200,36 @@ object YtWebViewEngine {
       comp.connect(makeup);
       makeup.connect(ctx.destination);
 
-      v.__wavDspNodes = { ctx: ctx, bass: bass, filters: filters, comp: comp, makeup: makeup };
+      v.__wavDspNodes = { ctx: ctx, source: source, bass: bass, filters: filters, comp: comp, makeup: makeup, bypassed: false };
       return v.__wavDspNodes;
     } catch (_) {
       return null;
     }
   }
 
+  function setGraphBypass(g, bypass) {
+    if (!g || g.bypassed === bypass) return;
+    g.bypassed = bypass;
+    try {
+      g.source.disconnect();
+      if (bypass) {
+        g.source.connect(g.ctx.destination);
+      } else {
+        g.source.connect(g.bass);
+      }
+    } catch (_) {}
+  }
+
   window.__wavApplyDsp = function () {
     var v = getVideo();
     var cfg = window.__wavDsp || {};
     if (!v) return;
+    var on = Boolean(cfg.enabled);
 
     if (!isAdActive()) {
-      var spd = Number(cfg.speed);
+      var spd = on ? Number(cfg.speed) : 1.0;
       if (!isFinite(spd) || spd < 0.75 || spd > 1.5) spd = 1.0;
-      var pp = cfg.preservesPitch !== false;
+      var pp = on ? (cfg.preservesPitch !== false) : true;
       try {
         if (typeof v.preservesPitch !== "undefined") v.preservesPitch = pp;
         if (typeof v.webkitPreservesPitch !== "undefined") v.webkitPreservesPitch = pp;
@@ -235,16 +249,28 @@ object YtWebViewEngine {
         activeGraph.ctx.resume().catch(function () {});
       }
       var now = activeGraph.ctx.currentTime;
-      var on = Boolean(cfg.enabled);
-      var bassDb = on ? (Math.max(0, Math.min(100, Number(cfg.bassBoost) || 0)) / 100.0) * 10.0 : 0;
+      if (!on) {
+        setGraphBypass(activeGraph, true);
+        activeGraph.bass.gain.setTargetAtTime(0, now, 0.02);
+        for (var j = 0; j < activeGraph.filters.length; j++) {
+          activeGraph.filters[j].gain.setTargetAtTime(0, now, 0.02);
+        }
+        activeGraph.comp.threshold.setTargetAtTime(0, now, 0.02);
+        activeGraph.comp.ratio.setTargetAtTime(1, now, 0.02);
+        activeGraph.makeup.gain.setTargetAtTime(1.0, now, 0.02);
+        return;
+      }
+
+      setGraphBypass(activeGraph, false);
+      var bassDb = (Math.max(0, Math.min(100, Number(cfg.bassBoost) || 0)) / 100.0) * 10.0;
       activeGraph.bass.gain.setTargetAtTime(bassDb, now, 0.03);
 
       for (var i = 0; i < activeGraph.filters.length; i++) {
-        var db = on && Array.isArray(cfg.bands) ? Math.max(-12, Math.min(12, Number(cfg.bands[i]) || 0)) : 0;
+        var db = Array.isArray(cfg.bands) ? Math.max(-12, Math.min(12, Number(cfg.bands[i]) || 0)) : 0;
         activeGraph.filters[i].gain.setTargetAtTime(db, now, 0.03);
       }
 
-      if (on && cfg.loudness) {
+      if (cfg.loudness) {
         activeGraph.comp.threshold.setTargetAtTime(-20, now, 0.04);
         activeGraph.comp.ratio.setTargetAtTime(3.6, now, 0.04);
         activeGraph.makeup.gain.setTargetAtTime(1.18, now, 0.04);
