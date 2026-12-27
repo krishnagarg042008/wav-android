@@ -16,6 +16,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.wav.android.data.AudioLabSettings
+import org.json.JSONArray
 import org.json.JSONObject
 
 sealed class YtEngineEvent {
@@ -26,7 +28,6 @@ sealed class YtEngineEvent {
 }
 
 private class BackgroundWebView(context: Context) : WebView(context) {
-    // Keep Chromium audio pipeline running when the screen turns off or app is backgrounded
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(View.VISIBLE)
     }
@@ -45,6 +46,12 @@ object YtWebViewEngine {
 
     @Volatile
     private var wantPlay: Boolean = false
+
+    @Volatile
+    private var currentVolume: Float = 1.0f
+
+    @Volatile
+    private var currentAudioLab: AudioLabSettings = AudioLabSettings()
 
     private var webView: BackgroundWebView? = null
 
@@ -65,16 +72,34 @@ object YtWebViewEngine {
 })();
 """
 
+    private fun dspJson(s: AudioLabSettings): JSONObject {
+        val arr = JSONArray()
+        for (i in 0 until 5) arr.put(s.bandsDb.getOrElse(i) { 0f }.toDouble())
+        return JSONObject().apply {
+            put("enabled", s.enabled)
+            put("bands", arr)
+            put("bassBoost", s.bassBoost.toDouble())
+            put("loudness", s.loudnessEnabled)
+            put("speed", s.speed.toDouble())
+            put("preservesPitch", s.preservesPitch)
+        }
+    }
+
     private fun buildBridgeJs(targetVideoId: String, shouldPlay: Boolean): String {
         val safeId = JSONObject.quote(targetVideoId)
+        val initialDsp = dspJson(currentAudioLab).toString()
+        val initialVol = currentVolume.toDouble()
         return """
 (function(){
   $VISIBILITY_SPOOF_JS
   window.__wavTargetId = $safeId;
   window.__wavWantPlay = $shouldPlay;
   window.__wavEndedSent = false;
+  window.__wavDsp = $initialDsp;
+  window.__wavVolume = $initialVol;
 
   if (window.__wavBridgeInstalled) {
+    if (window.__wavApplyDsp) window.__wavApplyDsp();
     if (window.__wavTick) window.__wavTick();
     return;
   }
@@ -83,6 +108,7 @@ object YtWebViewEngine {
   var lastSentState = "";
   var lastCt = -1;
   var playNudgeCount = 0;
+  var FREQS = [60, 230, 910, 3600, 14000];
 
   function emit(obj) {
     try {
@@ -117,6 +143,119 @@ object YtWebViewEngine {
     emit({ type: "state", videoId: window.__wavTargetId || "", state: st });
   }
 
+  function needsWebAudio(cfg) {
+    if (!cfg || !cfg.enabled) return false;
+    if (cfg.loudness || (cfg.bassBoost && cfg.bassBoost > 0.5)) return true;
+    if (Array.isArray(cfg.bands)) {
+      for (var i = 0; i < cfg.bands.length; i++) {
+        if (Math.abs(Number(cfg.bands[i]) || 0) > 0.1) return true;
+      }
+    }
+    return false;
+  }
+
+  function ensureDspGraph(v) {
+    if (!v) return null;
+    if (v.__wavDspNodes) return v.__wavDspNodes;
+    // Safety guard: only hook MSE blob: streams so CORS never silences playback
+    var src = v.currentSrc || v.src || "";
+    if (src.indexOf("blob:") !== 0) return null;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      var ctx = window.__wavAudioCtx || new AC();
+      window.__wavAudioCtx = ctx;
+      var source = ctx.createMediaElementSource(v);
+      var bass = ctx.createBiquadFilter();
+      bass.type = "lowshelf";
+      bass.frequency.value = 95;
+      bass.gain.value = 0;
+
+      var filters = FREQS.map(function (f, idx) {
+        var bq = ctx.createBiquadFilter();
+        bq.type = idx === 0 ? "lowshelf" : (idx === FREQS.length - 1 ? "highshelf" : "peaking");
+        bq.frequency.value = f;
+        bq.Q.value = 1.05;
+        bq.gain.value = 0;
+        return bq;
+      });
+
+      var comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = 0;
+      comp.knee.value = 24;
+      comp.ratio.value = 1;
+      comp.attack.value = 0.004;
+      comp.release.value = 0.18;
+
+      var makeup = ctx.createGain();
+      makeup.gain.value = 1.0;
+
+      source.connect(bass);
+      var prev = bass;
+      for (var i = 0; i < filters.length; i++) {
+        prev.connect(filters[i]);
+        prev = filters[i];
+      }
+      prev.connect(comp);
+      comp.connect(makeup);
+      makeup.connect(ctx.destination);
+
+      v.__wavDspNodes = { ctx: ctx, bass: bass, filters: filters, comp: comp, makeup: makeup };
+      return v.__wavDspNodes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  window.__wavApplyDsp = function () {
+    var v = getVideo();
+    var cfg = window.__wavDsp || {};
+    if (!v) return;
+
+    if (!isAdActive()) {
+      var spd = Number(cfg.speed);
+      if (!isFinite(spd) || spd < 0.75 || spd > 1.5) spd = 1.0;
+      var pp = cfg.preservesPitch !== false;
+      try {
+        if (typeof v.preservesPitch !== "undefined") v.preservesPitch = pp;
+        if (typeof v.webkitPreservesPitch !== "undefined") v.webkitPreservesPitch = pp;
+        if (Math.abs((v.playbackRate || 1) - spd) > 0.005) v.playbackRate = spd;
+      } catch (_) {}
+      try {
+        var targetVol = isFinite(window.__wavVolume) ? Math.max(0, Math.min(1, window.__wavVolume)) : 1;
+        if (Math.abs(v.volume - targetVol) > 0.01) v.volume = targetVol;
+      } catch (_) {}
+    }
+
+    var activeGraph = v.__wavDspNodes || (needsWebAudio(cfg) ? ensureDspGraph(v) : null);
+    if (!activeGraph) return;
+
+    try {
+      if (activeGraph.ctx.state === "suspended" && !v.paused) {
+        activeGraph.ctx.resume().catch(function () {});
+      }
+      var now = activeGraph.ctx.currentTime;
+      var on = Boolean(cfg.enabled);
+      var bassDb = on ? (Math.max(0, Math.min(100, Number(cfg.bassBoost) || 0)) / 100.0) * 10.0 : 0;
+      activeGraph.bass.gain.setTargetAtTime(bassDb, now, 0.03);
+
+      for (var i = 0; i < activeGraph.filters.length; i++) {
+        var db = on && Array.isArray(cfg.bands) ? Math.max(-12, Math.min(12, Number(cfg.bands[i]) || 0)) : 0;
+        activeGraph.filters[i].gain.setTargetAtTime(db, now, 0.03);
+      }
+
+      if (on && cfg.loudness) {
+        activeGraph.comp.threshold.setTargetAtTime(-20, now, 0.04);
+        activeGraph.comp.ratio.setTargetAtTime(3.6, now, 0.04);
+        activeGraph.makeup.gain.setTargetAtTime(1.18, now, 0.04);
+      } else {
+        activeGraph.comp.threshold.setTargetAtTime(0, now, 0.04);
+        activeGraph.comp.ratio.setTargetAtTime(1, now, 0.04);
+        activeGraph.makeup.gain.setTargetAtTime(1.0, now, 0.04);
+      }
+    } catch (_) {}
+  };
+
   window.__wavCmd = function(d) {
     if (!d || !d.cmd) return;
     var v = getVideo();
@@ -124,7 +263,7 @@ object YtWebViewEngine {
       window.__wavWantPlay = true;
       playNudgeCount = 0;
       if (v) {
-        try { v.muted = false; v.volume = 1; } catch (_) {}
+        try { v.muted = false; v.volume = window.__wavVolume; } catch (_) {}
         if (v.paused) {
           try {
             var p = v.play();
@@ -136,6 +275,7 @@ object YtWebViewEngine {
             }
           } catch (_) {}
         }
+        window.__wavApplyDsp();
       }
     } else if (d.cmd === "pause") {
       window.__wavWantPlay = false;
@@ -145,6 +285,17 @@ object YtWebViewEngine {
       var t = Number(d.time) || 0;
       if (v && isFinite(t) && t >= 0) {
         try { v.currentTime = t; } catch (_) {}
+      }
+    } else if (d.cmd === "dsp" && d.settings) {
+      window.__wavDsp = d.settings;
+      window.__wavApplyDsp();
+    } else if (d.cmd === "volume") {
+      var vol = Math.max(0, Math.min(1, Number(d.volume)));
+      if (isFinite(vol)) {
+        window.__wavVolume = vol;
+        if (v && !isAdActive()) {
+          try { v.volume = vol; } catch (_) {}
+        }
       }
     }
   };
@@ -156,7 +307,6 @@ object YtWebViewEngine {
     var pageId = getPageVideoId();
     if (pageId && pageId !== targetId) return;
 
-    // Lower video quality on movie_player if exposed to save bandwidth & battery
     try {
       var mp = document.getElementById('movie_player');
       if (mp && mp.setPlaybackQualityRange && !window.__wavQualSetFor) {
@@ -171,7 +321,6 @@ object YtWebViewEngine {
       return;
     }
 
-    // Handle pre-roll ads silently
     if (isAdActive()) {
       setState("buffering");
       try {
@@ -185,15 +334,11 @@ object YtWebViewEngine {
       return;
     }
 
-    try {
-      if (v.playbackRate !== 1) v.playbackRate = 1;
-    } catch (_) {}
+    window.__wavApplyDsp();
 
-    // Dismiss unmute overlay or auto-start playback when desired
     if (window.__wavWantPlay) {
       try {
         if (v.muted) v.muted = false;
-        if (v.volume < 0.99) v.volume = 1;
       } catch (_) {}
       var unmuteBtn = document.querySelector('.ytp-unmute');
       if (unmuteBtn) { try { unmuteBtn.click(); } catch (_) {} }
@@ -213,7 +358,6 @@ object YtWebViewEngine {
     var validDur = isFinite(dur) && dur > 1;
     var validCt = isFinite(ct) && ct >= 0;
 
-    // Detect clean track end before YouTube's own autoplay navigates away
     if (!window.__wavEndedSent && (v.ended || (validDur && validCt && ct >= dur - 0.45 && dur > 6))) {
       window.__wavEndedSent = true;
       window.__wavWantPlay = false;
@@ -270,7 +414,6 @@ object YtWebViewEngine {
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
 
-            // Clean Android Chrome mobile User-Agent (removes "; wv)" marker)
             val baseUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }.getOrDefault("")
             settings.userAgentString = if (baseUa.isNotBlank()) {
                 baseUa.replace("; wv)", ")")
@@ -288,7 +431,6 @@ object YtWebViewEngine {
                 ): Boolean {
                     val uri = request?.url ?: return true
                     val scheme = uri.scheme?.lowercase().orEmpty()
-                    // Never allow YouTube to bounce out to the external YouTube app or Play Store
                     if (scheme != "https" && scheme != "http") return true
                     val host = uri.host?.lowercase().orEmpty()
                     val allowed = host.endsWith("youtube.com") ||
@@ -335,7 +477,6 @@ object YtWebViewEngine {
         }
 
         webView = wv
-        // Pre-warm YouTube mobile origin
         if (currentVideoId.isNotBlank()) {
             wv.loadUrl("https://m.youtube.com/watch?v=$currentVideoId")
         } else {
@@ -388,10 +529,33 @@ object YtWebViewEngine {
         sendCommand(JSONObject().apply { put("cmd", "pause") })
     }
 
+    fun stop() {
+        wantPlay = false
+        currentVideoId = ""
+        sendCommand(JSONObject().apply { put("cmd", "pause") })
+    }
+
     fun seekToMs(ms: Long) {
         sendCommand(JSONObject().apply {
             put("cmd", "seek")
             put("time", ms.coerceAtLeast(0L) / 1000.0)
+        })
+    }
+
+    fun setVolume(vol: Float) {
+        val clamped = vol.coerceIn(0f, 1f)
+        currentVolume = clamped
+        sendCommand(JSONObject().apply {
+            put("cmd", "volume")
+            put("volume", clamped.toDouble())
+        })
+    }
+
+    fun applyAudioLab(settings: AudioLabSettings) {
+        currentAudioLab = settings
+        sendCommand(JSONObject().apply {
+            put("cmd", "dsp")
+            put("settings", dspJson(settings))
         })
     }
 }

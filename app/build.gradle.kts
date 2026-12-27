@@ -12,8 +12,8 @@ android {
         applicationId = "com.wav.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.2.0"
+        versionCode = 11
+        versionName = "0.3.0"
     }
 
     buildTypes {
@@ -63,8 +63,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Media3 (MediaSession + SimpleBasePlayer for native lockscreen & background service)
+    // Media3 (ExoPlayer for Local FLAC/MP3 + MediaSession for native lockscreen & background service)
     implementation("androidx.media3:media3-common:1.5.1")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
     implementation("com.google.guava:guava:33.3.1-android")
 

@@ -1,6 +1,8 @@
 package com.wav.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -30,10 +33,13 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -51,20 +57,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import com.wav.android.data.LocalMusicScanner
 import com.wav.android.data.Track
 import com.wav.android.data.UserPlaylist
 
-private enum class LibrarySubTab { LIKED, PLAYLISTS, RECENT }
+private enum class LibrarySubTab { LIKED, PLAYLISTS, DEVICE, RECENT }
 
 @Composable
 internal fun LibraryHubScreen(
     likedTracks: List<Track>,
     playlists: List<UserPlaylist>,
+    localTracks: List<Track>,
+    loadingLocalTracks: Boolean,
+    localPermissionGranted: Boolean,
     recentTracks: List<Track>,
     currentTrackId: String?,
     isPlaying: Boolean,
@@ -73,11 +84,19 @@ internal fun LibraryHubScreen(
     onDeletePlaylist: (String) -> Unit,
     onRemoveFromPlaylist: (String, String) -> Unit,
     onToggleLike: (Track) -> Unit,
-    onOpenPlaylistPicker: (Track) -> Unit
+    onOpenPlaylistPicker: (Track) -> Unit,
+    onLocalPermissionResult: (Boolean) -> Unit,
+    onRescanLocal: () -> Unit
 ) {
     var subTab by remember { mutableStateOf(LibrarySubTab.LIKED) }
     var openPlaylistId by remember { mutableStateOf<String?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        onLocalPermissionResult(granted)
+    }
 
     val openedPlaylist = playlists.firstOrNull { it.id == openPlaylistId }
 
@@ -113,21 +132,24 @@ internal fun LibraryHubScreen(
         return
     }
 
+    val likedIds = remember(likedTracks) { likedTracks.mapTo(HashSet()) { it.id } }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // Sub-Tab Switcher
-        Row(
+        // Horizontal Sub-Tab Switcher
+        LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(vertical = 6.dp),
+            contentPadding = PaddingValues(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             val pills = listOf(
                 Triple(LibrarySubTab.LIKED, "Liked", likedTracks.size),
                 Triple(LibrarySubTab.PLAYLISTS, "Playlists", playlists.size),
+                Triple(LibrarySubTab.DEVICE, "Device", localTracks.size),
                 Triple(LibrarySubTab.RECENT, "Recent", recentTracks.size)
             )
-            pills.forEach { (tab, label, count) ->
+            items(pills, key = { it.first }) { (tab, label, count) ->
                 val active = subTab == tab
                 Box(
                     modifier = Modifier
@@ -167,8 +189,6 @@ internal fun LibraryHubScreen(
                     ) {
                         item {
                             CollectionActionHeader(
-                                title = "Liked Songs",
-                                subtitle = "${likedTracks.size} tracks",
                                 onPlayAll = { onPlayList(likedTracks, 0, false) },
                                 onShuffle = { onPlayList(likedTracks, 0, true) }
                             )
@@ -235,7 +255,7 @@ internal fun LibraryHubScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Organize your favorite tracks offline-ready",
+                                    text = "Mix YouTube & local FLAC/MP3 tracks together",
                                     color = Color.White.copy(alpha = 0.56f),
                                     fontSize = 11.5.sp
                                 )
@@ -336,6 +356,130 @@ internal fun LibraryHubScreen(
                 }
             }
 
+            LibrarySubTab.DEVICE -> {
+                if (!localPermissionGranted) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .padding(horizontal = 28.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .border(1.dp, GlassBorder, RoundedCornerShape(24.dp))
+                                .padding(24.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = EmeraldGlow,
+                                modifier = Modifier.size(42.dp)
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "Play Offline FLAC & MP3",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Allow audio access to scan music stored on your phone with native ExoPlayer & hardware EQ.",
+                                color = Color.White.copy(alpha = 0.58f),
+                                fontSize = 12.5.sp,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            Box(
+                                modifier = Modifier
+                                    .tactileClick(pressedScale = 0.94f) {
+                                        permLauncher.launch(LocalMusicScanner.requiredAudioPermission())
+                                    }
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White)
+                                    .padding(horizontal = 22.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Scan Device Music",
+                                    color = Color.Black,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                } else if (loadingLocalTracks) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
+                    }
+                } else if (localTracks.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = Color.White.copy(alpha = 0.28f), modifier = Modifier.size(44.dp))
+                            Spacer(Modifier.height(10.dp))
+                            Text("No local music files found", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Put MP3, FLAC, M4A, or WAV files in Music/Downloads", color = Color.White.copy(alpha = 0.52f), fontSize = 12.sp)
+                            Spacer(Modifier.height(14.dp))
+                            Box(
+                                modifier = Modifier
+                                    .tactileClick { onRescanLocal() }
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .border(1.dp, GlassBorder, RoundedCornerShape(50))
+                                    .padding(horizontal = 18.dp, vertical = 8.dp)
+                            ) {
+                                Text("Rescan", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    CollectionActionHeader(
+                                        onPlayAll = { onPlayList(localTracks, 0, false) },
+                                        onShuffle = { onPlayList(localTracks, 0, true) }
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .tactileClick(pressedScale = 0.86f) { onRescanLocal() }
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color.White.copy(alpha = 0.09f))
+                                        .border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Rescan", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                        itemsIndexed(localTracks, key = { _, t -> t.id }) { idx, track ->
+                            TrackRowItem(
+                                track = track,
+                                isCurrent = track.id == currentTrackId,
+                                isPlaying = isPlaying && track.id == currentTrackId,
+                                isLiked = track.id in likedIds,
+                                onToggleLike = { onToggleLike(track) },
+                                onAddToPlaylist = { onOpenPlaylistPicker(track) },
+                                onClick = { onPlayList(localTracks, idx, false) }
+                            )
+                        }
+                    }
+                }
+            }
+
             LibrarySubTab.RECENT -> {
                 if (recentTracks.isEmpty()) {
                     EmptyLibraryState(
@@ -344,7 +488,6 @@ internal fun LibraryHubScreen(
                         subtitle = "Recently played songs will show up here"
                     )
                 } else {
-                    val likedIds = remember(likedTracks) { likedTracks.mapTo(HashSet()) { it.id } }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -455,8 +598,6 @@ private fun PlaylistDetailView(
             ) {
                 item {
                     CollectionActionHeader(
-                        title = playlist.name,
-                        subtitle = "${playlist.tracks.size} tracks",
                         onPlayAll = onPlayAll,
                         onShuffle = onShuffle
                     )
@@ -499,15 +640,13 @@ private fun PlaylistDetailView(
 
 @Composable
 private fun CollectionActionHeader(
-    title: String,
-    subtitle: String,
     onPlayAll: () -> Unit,
     onShuffle: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 6.dp),
+            .padding(bottom = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
@@ -563,7 +702,7 @@ private fun EmptyLibraryState(
             Spacer(Modifier.height(10.dp))
             Text(title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
-            Text(subtitle, color = Color.White.copy(alpha = 0.55f), fontSize = 12.5.sp)
+            Text(subtitle, color = Color.White.copy(alpha = 0.55f), fontSize = 12.5.sp, textAlign = TextAlign.Center)
         }
     }
 }
@@ -672,7 +811,6 @@ internal fun AddToPlaylistDialog(
 
             Spacer(Modifier.height(10.dp))
 
-            // Track preview pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -698,7 +836,6 @@ internal fun AddToPlaylistDialog(
 
             Spacer(Modifier.height(12.dp))
 
-            // Quick create + add
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

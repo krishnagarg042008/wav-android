@@ -14,7 +14,10 @@ import coil.ImageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.wav.android.data.AppTab
+import com.wav.android.data.AudioLabPresets
+import com.wav.android.data.AudioLabSettings
 import com.wav.android.data.HomeShelf
+import com.wav.android.data.LocalMusicScanner
 import com.wav.android.data.LocalStore
 import com.wav.android.data.ParsedLyrics
 import com.wav.android.data.Track
@@ -22,6 +25,8 @@ import com.wav.android.data.TrackStat
 import com.wav.android.data.UserPlaylist
 import com.wav.android.data.WrappedData
 import com.wav.android.data.YtMusicRepository
+import com.wav.android.playback.LocalAudioEngine
+import com.wav.android.playback.LocalEngineEvent
 import com.wav.android.playback.MediaSessionSnapshot
 import com.wav.android.playback.PlaybackBridge
 import com.wav.android.playback.WavPlaybackService
@@ -60,6 +65,7 @@ data class PlayerUiState(
     val playerExpanded: Boolean = false,
     val showLyrics: Boolean = false,
     val showQueue: Boolean = false,
+    val showAudioLab: Boolean = false,
     val lyrics: ParsedLyrics? = null,
     val loadingLyrics: Boolean = false,
     val lyricsOffsetMs: Long = 0L,
@@ -69,22 +75,40 @@ data class PlayerUiState(
     val recentTracks: List<Track> = emptyList(),
     val likedTracks: List<Track> = emptyList(),
     val playlists: List<UserPlaylist> = emptyList(),
+    val localTracks: List<Track> = emptyList(),
+    val loadingLocalTracks: Boolean = false,
+    val localPermissionGranted: Boolean = false,
     val wrapped: WrappedData = WrappedData(),
+    val audioLab: AudioLabSettings = AudioLabSettings(),
+    val sleepTimerEndAtMs: Long = 0L,
+    val sleepRemainingSec: Int = 0,
+    val sleepAfterCurrentTrack: Boolean = false,
     val playlistPickerTrack: Track? = null,
     val statusBanner: String? = null
 ) {
     val currentTrack: Track?
         get() = queue.getOrNull(currentIndex)
+
+    val isSleepTimerActive: Boolean
+        get() = sleepAfterCurrentTrack || sleepTimerEndAtMs > 0L
+
+    val isAudioLabActive: Boolean
+        get() = audioLab.enabled || audioLab.speed != 1.0f || isSleepTimerActive
 }
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val initialAudioLab = LocalStore.loadAudioLab(application)
+    private val initialLocalPerm = LocalMusicScanner.hasAudioPermission(application)
 
     private val _uiState = MutableStateFlow(
         PlayerUiState(
             recentTracks = loadRecentTracks(),
             likedTracks = LocalStore.loadLiked(application),
             playlists = LocalStore.loadPlaylists(application),
-            wrapped = LocalStore.loadWrapped(application)
+            wrapped = LocalStore.loadWrapped(application),
+            audioLab = initialAudioLab,
+            localPermissionGranted = initialLocalPerm
         )
     )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -93,22 +117,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var searchJob: Job? = null
     private var bannerJob: Job? = null
     private var errSkipJob: Job? = null
+    private var sleepTimerJob: Job? = null
     private var consecutiveErrors = 0
     private var lastAdvanceAtMs = 0L
     private var lastSessionSyncMs = 0L
     private val imageLoader = ImageLoader(application)
 
     init {
+        YtWebViewEngine.applyAudioLab(initialAudioLab)
+        LocalAudioEngine.applyAudioLab(initialAudioLab)
+
         PlaybackBridge.onPlayPauseRequested = { shouldPlay ->
-            if (shouldPlay) YtWebViewEngine.play() else YtWebViewEngine.pause()
+            setPlayback(shouldPlay)
         }
         PlaybackBridge.onNextRequested = { playNext(manual = true) }
         PlaybackBridge.onPrevRequested = { playPrevious() }
         PlaybackBridge.onSeekRequested = { ms -> seekTo(ms) }
 
         YtWebViewEngine.eventListener = { ev -> handleYtEvent(ev) }
+        LocalAudioEngine.eventListener = { ev -> handleLocalEvent(ev) }
         connectMediaSessionService()
         loadHome()
+        if (initialLocalPerm) {
+            scanDeviceMusic()
+        }
         startWrappedTicker()
     }
 
@@ -144,7 +176,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleYtEvent(ev: YtEngineEvent) {
-        val activeId = _uiState.value.currentTrack?.id.orEmpty()
+        val cur = _uiState.value.currentTrack
+        if (cur == null || cur.isLocal) return
+        val activeId = cur.id
+
         when (ev) {
             is YtEngineEvent.State -> {
                 if (ev.videoId.isNotBlank() && ev.videoId != activeId) return
@@ -221,6 +256,61 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun handleLocalEvent(ev: LocalEngineEvent) {
+        val cur = _uiState.value.currentTrack
+        if (cur == null || !cur.isLocal) return
+        val activeId = cur.id
+
+        when (ev) {
+            is LocalEngineEvent.State -> {
+                if (ev.trackId != activeId) return
+                if (ev.isPlaying) {
+                    errSkipJob?.cancel()
+                    consecutiveErrors = 0
+                }
+                _uiState.update {
+                    it.copy(
+                        isPlaying = ev.isPlaying,
+                        isBuffering = ev.isBuffering,
+                        positionUpdatedAtMs = SystemClock.elapsedRealtime()
+                    )
+                }
+                publishSessionNow()
+            }
+            is LocalEngineEvent.Progress -> {
+                if (ev.trackId != activeId) return
+                val nowElapsed = SystemClock.elapsedRealtime()
+                _uiState.update {
+                    it.copy(
+                        positionMs = ev.positionMs,
+                        positionUpdatedAtMs = nowElapsed,
+                        durationMs = if (ev.durationMs > 0L) ev.durationMs else it.durationMs
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastSessionSyncMs >= 4000L) {
+                    lastSessionSyncMs = now
+                    publishSessionNow()
+                }
+            }
+            is LocalEngineEvent.Ended -> {
+                if (ev.trackId != activeId) return
+                _uiState.update { it.copy(isBuffering = false) }
+                val now = System.currentTimeMillis()
+                if (now - lastAdvanceAtMs > 1200L) {
+                    lastAdvanceAtMs = now
+                    handleTrackEnded()
+                }
+            }
+            is LocalEngineEvent.Error -> {
+                if (ev.trackId != activeId) return
+                _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
+                publishSessionNow()
+                showBanner(ev.message)
+            }
+        }
+    }
+
     private fun publishSessionNow() {
         val s = _uiState.value
         val cur = s.currentTrack
@@ -257,12 +347,135 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showLyrics = lyrics, showQueue = queue) }
     }
 
+    fun setShowAudioLab(show: Boolean) {
+        _uiState.update { it.copy(showAudioLab = show) }
+    }
+
     fun nudgeLyricsOffset(deltaMs: Long) {
         _uiState.update { it.copy(lyricsOffsetMs = (it.lyricsOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)) }
     }
 
     fun resetLyricsOffset() {
         _uiState.update { it.copy(lyricsOffsetMs = 0L) }
+    }
+
+    // ---- Audio Lab DSP & Sleep Timer ----
+
+    fun updateAudioLab(transform: (AudioLabSettings) -> AudioLabSettings) {
+        val next = transform(_uiState.value.audioLab)
+        _uiState.update { it.copy(audioLab = next) }
+        YtWebViewEngine.applyAudioLab(next)
+        LocalAudioEngine.applyAudioLab(next)
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.saveAudioLab(getApplication(), next)
+        }
+    }
+
+    fun applyAudioPreset(name: String) {
+        val preset = AudioLabPresets.all.firstOrNull { it.first == name }?.second ?: return
+        _uiState.update { it.copy(audioLab = preset) }
+        YtWebViewEngine.applyAudioLab(preset)
+        LocalAudioEngine.applyAudioLab(preset)
+        showBanner("Audio Lab · $name")
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.saveAudioLab(getApplication(), preset)
+        }
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        sleepTimerJob?.cancel()
+        YtWebViewEngine.setVolume(1.0f)
+        LocalAudioEngine.setVolume(1.0f)
+
+        when {
+            minutes == 0 -> {
+                _uiState.update {
+                    it.copy(
+                        sleepTimerEndAtMs = 0L,
+                        sleepRemainingSec = 0,
+                        sleepAfterCurrentTrack = false
+                    )
+                }
+                showBanner("Sleep timer off")
+            }
+            minutes < 0 -> {
+                _uiState.update {
+                    it.copy(
+                        sleepTimerEndAtMs = 0L,
+                        sleepRemainingSec = 0,
+                        sleepAfterCurrentTrack = true
+                    )
+                }
+                showBanner("Will pause after current track")
+            }
+            else -> {
+                val endMs = System.currentTimeMillis() + minutes * 60_000L
+                _uiState.update {
+                    it.copy(
+                        sleepTimerEndAtMs = endMs,
+                        sleepRemainingSec = minutes * 60,
+                        sleepAfterCurrentTrack = false
+                    )
+                }
+                showBanner("Sleep timer · $minutes min (soft fade-out)")
+
+                sleepTimerJob = viewModelScope.launch {
+                    while (isActive) {
+                        val remMs = endMs - System.currentTimeMillis()
+                        if (remMs <= 0L) {
+                            setPlayback(false)
+                            delay(200L)
+                            YtWebViewEngine.setVolume(1.0f)
+                            LocalAudioEngine.setVolume(1.0f)
+                            _uiState.update {
+                                it.copy(
+                                    sleepTimerEndAtMs = 0L,
+                                    sleepRemainingSec = 0,
+                                    sleepAfterCurrentTrack = false
+                                )
+                            }
+                            showBanner("Sleep timer finished — paused")
+                            break
+                        }
+
+                        val remSec = ((remMs + 999L) / 1000L).toInt()
+                        _uiState.update { it.copy(sleepRemainingSec = remSec) }
+
+                        // Soft 10-second linear fade-out before pausing
+                        if (remMs <= 10_000L) {
+                            val vol = (remMs / 10_000f).coerceIn(0.05f, 1.0f)
+                            YtWebViewEngine.setVolume(vol)
+                            LocalAudioEngine.setVolume(vol)
+                        }
+                        delay(500L)
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Device Local Music ----
+
+    fun onLocalPermissionResult(granted: Boolean) {
+        _uiState.update { it.copy(localPermissionGranted = granted) }
+        if (granted) {
+            scanDeviceMusic()
+        } else {
+            showBanner("Audio permission needed to scan device songs")
+        }
+    }
+
+    fun scanDeviceMusic() {
+        val app = getApplication<Application>()
+        val hasPerm = LocalMusicScanner.hasAudioPermission(app)
+        _uiState.update { it.copy(localPermissionGranted = hasPerm) }
+        if (!hasPerm) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(loadingLocalTracks = true) }
+            val scanned = LocalMusicScanner.scanDeviceMusic(app)
+            _uiState.update { it.copy(localTracks = scanned, loadingLocalTracks = false) }
+        }
     }
 
     // ---- Liked Songs & Playlists ----
@@ -301,9 +514,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         )
         val updated = listOf(newPl) + _uiState.value.playlists
         _uiState.update { it.copy(playlists = updated) }
-        showBanner(
-            if (initialTrack != null) "Added to \"$name\"" else "Created \"$name\""
-        )
+        showBanner(if (initialTrack != null) "Added to \"$name\"" else "Created \"$name\"")
         viewModelScope.launch(Dispatchers.IO) {
             LocalStore.savePlaylists(getApplication(), updated)
         }
@@ -365,6 +576,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun replayTrackStat(stat: TrackStat) {
+        if (stat.id.startsWith("local_")) {
+            val match = _uiState.value.localTracks.firstOrNull { it.id == stat.id }
+            if (match != null) {
+                playFromList(listOf(match), 0)
+            } else {
+                showBanner("Local file not found on device")
+            }
+            return
+        }
         playTrackWithRadio(
             Track(
                 id = stat.id,
@@ -403,6 +623,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // ---- Playback ----
 
     fun playTrackWithRadio(track: Track) {
+        if (track.isLocal) {
+            playFromList(listOf(track), 0)
+            return
+        }
         consecutiveErrors = 0
         _uiState.update {
             it.copy(
@@ -483,7 +707,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         publishSessionNow()
 
-        YtWebViewEngine.load(track.id)
+        if (track.isLocal && track.localUri.isNotBlank()) {
+            YtWebViewEngine.stop()
+            LocalAudioEngine.loadAndPlay(getApplication(), track.id, track.localUri)
+        } else {
+            LocalAudioEngine.stop()
+            YtWebViewEngine.load(track.id)
+        }
 
         viewModelScope.launch {
             val lyr = YtMusicRepository.fetchLyrics(track.title, track.artist, expectedSec)
@@ -493,23 +723,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun togglePlayPause() {
-        val state = _uiState.value
-        if (state.currentTrack == null) return
-        if (state.isPlaying) {
-            YtWebViewEngine.pause()
+    private fun setPlayback(shouldPlay: Boolean) {
+        val cur = _uiState.value.currentTrack ?: return
+        if (shouldPlay) {
+            if (cur.isLocal) LocalAudioEngine.play() else YtWebViewEngine.play()
+        } else {
+            if (cur.isLocal) LocalAudioEngine.pause() else YtWebViewEngine.pause()
             _uiState.update {
                 it.copy(isPlaying = false, positionUpdatedAtMs = SystemClock.elapsedRealtime())
             }
             publishSessionNow()
-        } else {
-            YtWebViewEngine.play()
         }
     }
 
+    fun togglePlayPause() {
+        val state = _uiState.value
+        if (state.currentTrack == null) return
+        setPlayback(!state.isPlaying)
+    }
+
     fun seekTo(ms: Long) {
+        val cur = _uiState.value.currentTrack ?: return
         val clamped = ms.coerceAtLeast(0L)
-        YtWebViewEngine.seekToMs(clamped)
+        if (cur.isLocal) LocalAudioEngine.seekToMs(clamped) else YtWebViewEngine.seekToMs(clamped)
         _uiState.update {
             it.copy(positionMs = clamped, positionUpdatedAtMs = SystemClock.elapsedRealtime())
         }
@@ -547,9 +783,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun handleTrackEnded() {
         val state = _uiState.value
+        if (state.sleepAfterCurrentTrack) {
+            _uiState.update { it.copy(sleepAfterCurrentTrack = false, isPlaying = false) }
+            publishSessionNow()
+            showBanner("Sleep timer — paused after track")
+            return
+        }
         if (state.repeatMode == 2) {
             seekTo(0L)
-            YtWebViewEngine.play()
+            setPlayback(true)
             return
         }
         val nextIdx = resolveNextIndex(state, manual = false)
@@ -585,7 +827,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun extractPalette(url: String) {
-        if (url.isBlank()) return
+        if (url.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    accentColor = 0xFF4F5D95.toInt(),
+                    accentSecondary = 0xFF1D233B.toInt(),
+                    accentTertiary = 0xFF2B1B3D.toInt()
+                )
+            }
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val req = ImageRequest.Builder(getApplication())
@@ -639,6 +890,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     put("album", t.album)
                     put("durationText", t.durationText)
                     put("thumbnailUrl", t.thumbnailUrl)
+                    put("isLocal", t.isLocal)
+                    put("localUri", t.localUri)
+                    put("formatBadge", t.formatBadge)
                 })
             }
             prefs().edit().putString("recent_tracks", arr.toString()).apply()
@@ -662,7 +916,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                                 artist = o.optString("artist", "Unknown Artist"),
                                 album = o.optString("album", ""),
                                 durationText = o.optString("durationText", ""),
-                                thumbnailUrl = o.optString("thumbnailUrl", "")
+                                thumbnailUrl = o.optString("thumbnailUrl", ""),
+                                isLocal = o.optBoolean("isLocal", false),
+                                localUri = o.optString("localUri", ""),
+                                formatBadge = o.optString("formatBadge", "")
                             )
                         )
                     }
@@ -672,7 +929,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        sleepTimerJob?.cancel()
         YtWebViewEngine.eventListener = null
+        LocalAudioEngine.eventListener = null
+        LocalAudioEngine.release()
         PlaybackBridge.onPlayPauseRequested = null
         PlaybackBridge.onNextRequested = null
         PlaybackBridge.onPrevRequested = null

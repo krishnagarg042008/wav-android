@@ -12,6 +12,7 @@ object LocalStore {
     private const val KEY_LIKED = "liked_tracks"
     private const val KEY_PLAYLISTS = "user_playlists"
     private const val KEY_WRAPPED = "wrapped_stats_v1"
+    private const val KEY_AUDIO_LAB = "audio_lab_v1"
 
     private const val MAX_TRACKS_ALL = 500
     private const val MAX_TRACKS_YEAR = 400
@@ -41,6 +42,9 @@ object LocalStore {
         put("album", t.album)
         put("durationText", t.durationText)
         put("thumbnailUrl", t.thumbnailUrl)
+        put("isLocal", t.isLocal)
+        put("localUri", t.localUri)
+        put("formatBadge", t.formatBadge)
     }
 
     private fun trackFromJson(o: JSONObject?): Track? {
@@ -54,7 +58,10 @@ object LocalStore {
             artist = o.optString("artist", "Unknown Artist"),
             album = o.optString("album", ""),
             durationText = o.optString("durationText", ""),
-            thumbnailUrl = o.optString("thumbnailUrl", "")
+            thumbnailUrl = o.optString("thumbnailUrl", ""),
+            isLocal = o.optBoolean("isLocal", false),
+            localUri = o.optString("localUri", ""),
+            formatBadge = o.optString("formatBadge", "")
         )
     }
 
@@ -355,5 +362,43 @@ object LocalStore {
             cursor.add(Calendar.DAY_OF_YEAR, -1)
         }
         return streak to active.size
+    }
+
+    // ---- Audio Lab Settings ----
+
+    fun loadAudioLab(ctx: Context): AudioLabSettings {
+        val raw = prefs(ctx).getString(KEY_AUDIO_LAB, null) ?: return AudioLabSettings()
+        return runCatching {
+            val o = JSONObject(raw)
+            val arr = o.optJSONArray("bandsDb")
+            val bands = List(5) { idx ->
+                if (arr != null && idx < arr.length()) arr.optDouble(idx, 0.0).toFloat().coerceIn(-12f, 12f)
+                else 0f
+            }
+            AudioLabSettings(
+                enabled = o.optBoolean("enabled", false),
+                presetName = o.optString("presetName", "Flat"),
+                bandsDb = bands,
+                bassBoost = o.optDouble("bassBoost", 0.0).toFloat().coerceIn(0f, 100f),
+                loudnessEnabled = o.optBoolean("loudnessEnabled", false),
+                speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.75f, 1.50f),
+                preservesPitch = o.optBoolean("preservesPitch", true)
+            )
+        }.getOrDefault(AudioLabSettings())
+    }
+
+    fun saveAudioLab(ctx: Context, settings: AudioLabSettings) {
+        val bandsArr = JSONArray()
+        for (i in 0 until 5) bandsArr.put(settings.bandsDb.getOrElse(i) { 0f }.toDouble())
+        val obj = JSONObject().apply {
+            put("enabled", settings.enabled)
+            put("presetName", settings.presetName)
+            put("bandsDb", bandsArr)
+            put("bassBoost", settings.bassBoost.toDouble())
+            put("loudnessEnabled", settings.loudnessEnabled)
+            put("speed", settings.speed.toDouble())
+            put("preservesPitch", settings.preservesPitch)
+        }
+        prefs(ctx).edit().putString(KEY_AUDIO_LAB, obj.toString()).apply()
     }
 }

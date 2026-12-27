@@ -6,7 +6,10 @@ data class Track(
     val artist: String,
     val album: String = "",
     val durationText: String = "",
-    val thumbnailUrl: String = ""
+    val thumbnailUrl: String = "",
+    val isLocal: Boolean = false,
+    val localUri: String = "",
+    val formatBadge: String = ""
 )
 
 data class HomeShelf(
@@ -43,6 +46,75 @@ data class WrappedData(
     val monthly: Map<String, WrappedPeriodBucket> = emptyMap(),
     val yearly: Map<String, WrappedPeriodBucket> = emptyMap()
 )
+
+data class AudioLabSettings(
+    val enabled: Boolean = false,
+    val presetName: String = "Flat",
+    val bandsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f), // 60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz (-12..+12)
+    val bassBoost: Float = 0f, // 0..100
+    val loudnessEnabled: Boolean = false,
+    val speed: Float = 1.0f, // 0.75..1.50
+    val preservesPitch: Boolean = true
+)
+
+object AudioLabPresets {
+    val all: List<Pair<String, AudioLabSettings>> = listOf(
+        "Flat" to AudioLabSettings(
+            enabled = false,
+            presetName = "Flat",
+            bandsDb = listOf(0f, 0f, 0f, 0f, 0f),
+            bassBoost = 0f,
+            loudnessEnabled = false,
+            speed = 1.0f,
+            preservesPitch = true
+        ),
+        "Bass Boost" to AudioLabSettings(
+            enabled = true,
+            presetName = "Bass Boost",
+            bandsDb = listOf(6.5f, 3.5f, 0f, 1.0f, 2.0f),
+            bassBoost = 55f,
+            loudnessEnabled = true,
+            speed = 1.0f,
+            preservesPitch = true
+        ),
+        "Vocal" to AudioLabSettings(
+            enabled = true,
+            presetName = "Vocal",
+            bandsDb = listOf(-2.0f, 1.0f, 4.5f, 3.5f, 1.5f),
+            bassBoost = 0f,
+            loudnessEnabled = false,
+            speed = 1.0f,
+            preservesPitch = true
+        ),
+        "Late Night" to AudioLabSettings(
+            enabled = true,
+            presetName = "Late Night",
+            bandsDb = listOf(3.0f, 2.0f, 0.5f, -1.5f, -2.5f),
+            bassBoost = 25f,
+            loudnessEnabled = true,
+            speed = 1.0f,
+            preservesPitch = true
+        ),
+        "Studio V" to AudioLabSettings(
+            enabled = true,
+            presetName = "Studio V",
+            bandsDb = listOf(5.0f, 1.5f, -1.5f, 3.0f, 5.0f),
+            bassBoost = 30f,
+            loudnessEnabled = false,
+            speed = 1.0f,
+            preservesPitch = true
+        ),
+        "Slowed + Warm" to AudioLabSettings(
+            enabled = true,
+            presetName = "Slowed + Warm",
+            bandsDb = listOf(4.0f, 2.5f, 0f, -1.0f, -2.0f),
+            bassBoost = 35f,
+            loudnessEnabled = true,
+            speed = 0.85f,
+            preservesPitch = false
+        )
+    )
+}
 
 data class LyricWord(
     val startMs: Long,

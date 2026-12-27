@@ -88,7 +88,9 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -275,11 +277,11 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
 
     val sheetOpen = state.playerExpanded && state.currentTrack != null
 
-    BackHandler(enabled = state.playerExpanded) {
-        if (state.showLyrics || state.showQueue) {
-            viewModel.setSheetStage(lyrics = false, queue = false)
-        } else {
-            viewModel.setPlayerExpanded(false)
+    BackHandler(enabled = state.showAudioLab || state.playerExpanded) {
+        when {
+            state.showAudioLab -> viewModel.setShowAudioLab(false)
+            state.showLyrics || state.showQueue -> viewModel.setSheetStage(lyrics = false, queue = false)
+            else -> viewModel.setPlayerExpanded(false)
         }
     }
 
@@ -353,13 +355,41 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                         )
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .border(1.dp, GlassBorder, RoundedCornerShape(50))
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .tactileClick(pressedScale = 0.88f) { viewModel.setShowAudioLab(true) }
+                                .clip(CircleShape)
+                                .background(
+                                    if (state.isAudioLabActive) EmeraldGlow.copy(alpha = 0.18f)
+                                    else Color.White.copy(alpha = 0.08f)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (state.isAudioLabActive) EmeraldGlow.copy(alpha = 0.55f) else GlassBorder,
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "Audio Lab",
+                                tint = if (state.isAudioLabActive) EmeraldGlow else Color.White.copy(alpha = 0.82f),
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, GlassBorder, RoundedCornerShape(50))
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
                         AnimatedContent(
                             targetState = state.activeTab,
                             transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
@@ -377,6 +407,7 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+                    }
                     }
                 }
 
@@ -419,6 +450,9 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                             AppTab.LIBRARY -> LibraryHubScreen(
                                 likedTracks = state.likedTracks,
                                 playlists = state.playlists,
+                                localTracks = state.localTracks,
+                                loadingLocalTracks = state.loadingLocalTracks,
+                                localPermissionGranted = state.localPermissionGranted,
                                 recentTracks = state.recentTracks,
                                 currentTrackId = state.currentTrack?.id,
                                 isPlaying = state.isPlaying,
@@ -427,7 +461,9 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                                 onDeletePlaylist = { viewModel.deletePlaylist(it) },
                                 onRemoveFromPlaylist = { plId, tId -> viewModel.removeTrackFromPlaylist(plId, tId) },
                                 onToggleLike = { viewModel.toggleLike(it) },
-                                onOpenPlaylistPicker = { viewModel.openPlaylistPicker(it) }
+                                onOpenPlaylistPicker = { viewModel.openPlaylistPicker(it) },
+                                onLocalPermissionResult = { viewModel.onLocalPermissionResult(it) },
+                                onRescanLocal = { viewModel.scanDeviceMusic() }
                             )
                             AppTab.WRAPPED -> WrappedScreen(
                                 data = state.wrapped,
@@ -498,10 +534,35 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                 onCycleRepeat = { viewModel.cycleRepeatMode() },
                 onToggleLike = { state.currentTrack?.let { viewModel.toggleLike(it) } },
                 onOpenPlaylistPicker = { state.currentTrack?.let { viewModel.openPlaylistPicker(it) } },
+                onOpenAudioLab = { viewModel.setShowAudioLab(true) },
                 onSelectStage = { lyrics, queue -> viewModel.setSheetStage(lyrics, queue) },
                 onJumpQueue = { viewModel.jumpToQueueIndex(it) },
                 onNudgeLyricsOffset = { viewModel.nudgeLyricsOffset(it) },
                 onResetLyricsOffset = { viewModel.resetLyricsOffset() }
+            )
+        }
+
+        // Audio Lab & Sleep Timer Overlay
+        AnimatedVisibility(
+            visible = state.showAudioLab,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = tween(280, easing = FastOutSlowInEasing)
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(220, easing = FastOutSlowInEasing)
+            ) + fadeOut(tween(160))
+        ) {
+            AudioLabOverlay(
+                settings = state.audioLab,
+                isLocalTrack = state.currentTrack?.isLocal == true,
+                sleepRemainingSec = state.sleepRemainingSec,
+                sleepAfterTrack = state.sleepAfterCurrentTrack,
+                onClose = { viewModel.setShowAudioLab(false) },
+                onApplyPreset = { viewModel.applyAudioPreset(it) },
+                onUpdateSettings = { viewModel.updateAudioLab(it) },
+                onSetSleepTimer = { viewModel.setSleepTimerMinutes(it) }
             )
         }
 
@@ -892,15 +953,28 @@ internal fun TrackRowItem(
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        AsyncImage(
-            model = track.thumbnailUrl,
-            contentDescription = track.title,
-            contentScale = ContentScale.Crop,
+        Box(
             modifier = Modifier
                 .size(50.dp)
                 .clip(RoundedCornerShape(13.dp))
-                .background(GlassCard)
-        )
+                .background(GlassCard),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.35f),
+                modifier = Modifier.size(22.dp)
+            )
+            if (track.thumbnailUrl.isNotBlank()) {
+                AsyncImage(
+                    model = track.thumbnailUrl,
+                    contentDescription = track.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -912,13 +986,33 @@ internal fun TrackRowItem(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = track.artist,
-                color = Color.White.copy(alpha = 0.58f),
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (track.formatBadge.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(EmeraldGlow.copy(alpha = 0.18f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = track.formatBadge,
+                            color = EmeraldGlow,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+                Text(
+                    text = track.artist,
+                    color = Color.White.copy(alpha = 0.58f),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         if (isPlaying) {
             LiveMiniBars(color = EmeraldGlow, modifier = Modifier.padding(horizontal = 6.dp))
@@ -1236,6 +1330,7 @@ private fun NowPlayingSheet(
     onCycleRepeat: () -> Unit,
     onToggleLike: () -> Unit,
     onOpenPlaylistPicker: () -> Unit,
+    onOpenAudioLab: () -> Unit,
     onSelectStage: (lyrics: Boolean, queue: Boolean) -> Unit,
     onJumpQueue: (Int) -> Unit,
     onNudgeLyricsOffset: (Long) -> Unit,
@@ -1368,7 +1463,30 @@ private fun NowPlayingSheet(
                         }
                     )
 
-                    Spacer(Modifier.width(38.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .tactileClick(pressedScale = 0.86f) { onOpenAudioLab() }
+                            .clip(CircleShape)
+                            .background(
+                                if (state.isAudioLabActive) EmeraldGlow.copy(alpha = 0.20f)
+                                else Color.White.copy(alpha = 0.10f)
+                            )
+                            .border(
+                                1.dp,
+                                if (state.isAudioLabActive) EmeraldGlow.copy(alpha = 0.55f)
+                                else Color.White.copy(alpha = 0.16f),
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Audio Lab",
+                            tint = if (state.isAudioLabActive) EmeraldGlow else Color.White,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
 
                 AnimatedVisibility(
