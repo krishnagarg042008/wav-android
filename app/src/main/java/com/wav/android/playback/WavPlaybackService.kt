@@ -5,8 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.media.AudioAttributes as PlatformAudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
@@ -39,8 +37,6 @@ class WavPlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var virtualPlayer: WavVirtualPlayer? = null
     private var mediaSession: MediaSession? = null
-    private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var noisyRegistered = false
 
@@ -52,19 +48,9 @@ class WavPlaybackService : MediaSessionService() {
         }
     }
 
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                PlaybackBridge.onPlayPauseRequested?.invoke(false)
-            }
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
 
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Wav::BackgroundAudio")?.apply {
             setReferenceCounted(false)
@@ -146,36 +132,19 @@ class WavPlaybackService : MediaSessionService() {
         serviceScope.launch {
             PlaybackBridge.sessionState.collect { snap ->
                 basePlayer.applySnapshot(snap)
-                updatePowerAndFocus(snap.isPlaying)
+                updateWakeLock(snap.isPlaying)
             }
         }
     }
 
-    private fun updatePowerAndFocus(playing: Boolean) {
+    private fun updateWakeLock(playing: Boolean) {
         if (playing) {
             if (wakeLock?.isHeld == false) {
                 runCatching { wakeLock?.acquire(4 * 60 * 60 * 1000L) }
             }
-            if (focusRequest == null) {
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(
-                        PlatformAudioAttributes.Builder()
-                            .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
-                            .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .setOnAudioFocusChangeListener(audioFocusListener)
-                    .build()
-                focusRequest = req
-                runCatching { audioManager?.requestAudioFocus(req) }
-            }
         } else {
             if (wakeLock?.isHeld == true) {
                 runCatching { wakeLock?.release() }
-            }
-            focusRequest?.let { req ->
-                runCatching { audioManager?.abandonAudioFocusRequest(req) }
-                focusRequest = null
             }
         }
     }
@@ -192,7 +161,7 @@ class WavPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        updatePowerAndFocus(false)
+        updateWakeLock(false)
         if (noisyRegistered) {
             runCatching { unregisterReceiver(noisyReceiver) }
             noisyRegistered = false

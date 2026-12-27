@@ -122,12 +122,21 @@ object YtWebViewEngine {
     var v = getVideo();
     if (d.cmd === "play") {
       window.__wavWantPlay = true;
+      playNudgeCount = 0;
       if (v) {
         try { v.muted = false; v.volume = 1; } catch (_) {}
-        try { v.play().catch(function(){}); } catch (_) {}
+        if (v.paused) {
+          try {
+            var p = v.play();
+            if (p && p.catch) {
+              p.catch(function(){
+                var btn = document.querySelector('.ytp-large-play-button');
+                if (btn && v.paused) { try { btn.click(); } catch (_) {} }
+              });
+            }
+          } catch (_) {}
+        }
       }
-      var btn = document.querySelector('.ytp-large-play-button, button[aria-label="Play"]');
-      if (btn) { try { btn.click(); } catch (_) {} }
     } else if (d.cmd === "pause") {
       window.__wavWantPlay = false;
       if (v) { try { v.pause(); } catch (_) {} }
@@ -192,8 +201,8 @@ object YtWebViewEngine {
       if (v.paused && !v.ended && playNudgeCount < 25) {
         playNudgeCount++;
         try { v.play().catch(function(){}); } catch (_) {}
-        var playBtn = document.querySelector('.ytp-large-play-button, .ytm-custom-control-play-pause-button, button[aria-label="Play"]');
-        if (playBtn && playNudgeCount % 3 === 1) {
+        var playBtn = document.querySelector('.ytp-large-play-button');
+        if (playBtn && v.currentTime < 0.2 && playNudgeCount % 4 === 1) {
           try { playBtn.click(); } catch (_) {}
         }
       }
