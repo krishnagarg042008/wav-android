@@ -50,6 +50,9 @@ data class PlayerUiState(
     val activeTab: AppTab = AppTab.HOME,
     val homeShelves: List<HomeShelf> = emptyList(),
     val loadingHome: Boolean = true,
+    val activeMood: String = "All",
+    val moodTracks: List<Track> = emptyList(),
+    val loadingMood: Boolean = false,
     val searchQuery: String = "",
     val searchResults: List<Track> = emptyList(),
     val loadingSearch: Boolean = false,
@@ -115,6 +118,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private var controller: MediaController? = null
     private var searchJob: Job? = null
+    private var moodJob: Job? = null
     private var bannerJob: Job? = null
     private var errSkipJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -602,6 +606,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(loadingHome = true) }
             val shelves = YtMusicRepository.getHomeShelves()
             _uiState.update { it.copy(homeShelves = shelves, loadingHome = false) }
+        }
+    }
+
+    fun selectMood(mood: String) {
+        moodJob?.cancel()
+        if (mood == "All") {
+            _uiState.update { it.copy(activeMood = "All", moodTracks = emptyList(), loadingMood = false) }
+            return
+        }
+        val query = when (mood) {
+            "Punjabi" -> "latest punjabi hits karan aujla diljit ap dhillon"
+            "Romantic" -> "arijit singh atif aslam romantic hindi hits"
+            "Late Night" -> "late night drive lofi hindi slowed reverb chill"
+            "Chill" -> "indie hindi chill acoustic anuv jain prateek kuhad"
+            "Party" -> "bollywood punjabi party dance hits badshah honey singh"
+            else -> mood
+        }
+        _uiState.update { it.copy(activeMood = mood, loadingMood = true) }
+        moodJob = viewModelScope.launch {
+            val res = runCatching { YtMusicRepository.searchTracks(query, limit = 20) }.getOrDefault(emptyList())
+            _uiState.update { it.copy(moodTracks = res, loadingMood = false) }
         }
     }
 

@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -86,7 +87,8 @@ internal fun LibraryHubScreen(
     onToggleLike: (Track) -> Unit,
     onOpenPlaylistPicker: (Track) -> Unit,
     onLocalPermissionResult: (Boolean) -> Unit,
-    onRescanLocal: () -> Unit
+    onRescanLocal: () -> Unit,
+    bottomPadding: Dp = 100.dp
 ) {
     var subTab by remember { mutableStateOf(LibrarySubTab.LIKED) }
     var openPlaylistId by remember { mutableStateOf<String?>(null) }
@@ -127,7 +129,8 @@ internal fun LibraryHubScreen(
             onDeletePlaylist = {
                 onDeletePlaylist(openedPlaylist.id)
                 openPlaylistId = null
-            }
+            },
+            bottomPadding = bottomPadding
         )
         return
     }
@@ -184,7 +187,7 @@ internal fun LibraryHubScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPadding),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         item {
@@ -211,7 +214,7 @@ internal fun LibraryHubScreen(
             LibrarySubTab.PLAYLISTS -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     item {
@@ -290,28 +293,44 @@ internal fun LibraryHubScreen(
                                     .padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val cover = pl.tracks.firstOrNull()?.thumbnailUrl.orEmpty()
+                                val covers = pl.tracks.mapNotNull { it.thumbnailUrl.takeIf { u -> u.isNotBlank() } }.distinct().take(4)
                                 Box(
                                     modifier = Modifier
-                                        .size(54.dp)
+                                        .size(56.dp)
                                         .clip(RoundedCornerShape(14.dp))
-                                        .background(GlassCard),
+                                        .background(GlassCard)
+                                        .border(1.dp, GlassTopBorder, RoundedCornerShape(14.dp)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (cover.isNotBlank()) {
-                                        AsyncImage(
-                                            model = cover,
-                                            contentDescription = pl.name,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.PlaylistPlay,
-                                            contentDescription = null,
-                                            tint = Color.White.copy(alpha = 0.55f),
-                                            modifier = Modifier.size(28.dp)
-                                        )
+                                    when {
+                                        covers.size >= 4 -> {
+                                            Column(modifier = Modifier.fillMaxSize()) {
+                                                Row(modifier = Modifier.weight(1f)) {
+                                                    AsyncImage(model = covers[0], contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.weight(1f).fillMaxSize())
+                                                    AsyncImage(model = covers[1], contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.weight(1f).fillMaxSize())
+                                                }
+                                                Row(modifier = Modifier.weight(1f)) {
+                                                    AsyncImage(model = covers[2], contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.weight(1f).fillMaxSize())
+                                                    AsyncImage(model = covers[3], contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.weight(1f).fillMaxSize())
+                                                }
+                                            }
+                                        }
+                                        covers.isNotEmpty() -> {
+                                            AsyncImage(
+                                                model = covers.first(),
+                                                contentDescription = pl.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                        else -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PlaylistPlay,
+                                                contentDescription = null,
+                                                tint = Color.White.copy(alpha = 0.55f),
+                                                modifier = Modifier.size(28.dp)
+                                            )
+                                        }
                                     }
                                 }
                                 Spacer(Modifier.width(12.dp))
@@ -435,7 +454,7 @@ internal fun LibraryHubScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPadding),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         item {
@@ -490,7 +509,7 @@ internal fun LibraryHubScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPadding),
                         verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         itemsIndexed(recentTracks, key = { _, t -> "rec_${t.id}" }) { idx, track ->
@@ -521,7 +540,8 @@ private fun PlaylistDetailView(
     onShuffle: () -> Unit,
     onTrackClick: (Int) -> Unit,
     onRemoveTrack: (String) -> Unit,
-    onDeletePlaylist: () -> Unit
+    onDeletePlaylist: () -> Unit,
+    bottomPadding: Dp = 100.dp
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -593,7 +613,7 @@ private fun PlaylistDetailView(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPadding),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {

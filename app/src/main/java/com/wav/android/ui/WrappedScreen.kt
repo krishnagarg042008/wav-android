@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -96,7 +97,8 @@ private fun formatMonthLabel(monthKey: String): String {
 internal fun WrappedScreen(
     data: WrappedData,
     onReplayTrack: (TrackStat) -> Unit,
-    onReset: () -> Unit
+    onReset: () -> Unit,
+    bottomPadding: Dp = 100.dp
 ) {
     val nowKeys = remember {
         val now = Calendar.getInstance()
@@ -206,7 +208,7 @@ internal fun WrappedScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Header + Streak + Reset
@@ -305,7 +307,7 @@ internal fun WrappedScreen(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(20.dp))
                     .background(Color.White.copy(alpha = 0.06f))
-                    .border(1.dp, GlassBorder, RoundedCornerShape(20.dp))
+                    .border(1.dp, GlassTopBorder, RoundedCornerShape(20.dp))
                     .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -472,7 +474,7 @@ internal fun WrappedScreen(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(22.dp))
                             .background(Color.White.copy(alpha = 0.06f))
-                            .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                            .border(1.dp, GlassTopBorder, RoundedCornerShape(22.dp))
                             .padding(16.dp)
                     ) {
                         Row(
@@ -543,7 +545,7 @@ internal fun WrappedScreen(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(22.dp))
                             .background(Color.White.copy(alpha = 0.06f))
-                            .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                            .border(1.dp, GlassTopBorder, RoundedCornerShape(22.dp))
                             .padding(16.dp)
                     ) {
                         Row(
@@ -610,7 +612,7 @@ internal fun WrappedScreen(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(22.dp))
                             .background(Color.White.copy(alpha = 0.06f))
-                            .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                            .border(1.dp, GlassTopBorder, RoundedCornerShape(22.dp))
                             .padding(16.dp)
                     ) {
                         Text("24-Hour Listening Heatmap", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
@@ -656,7 +658,7 @@ internal fun WrappedScreen(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
                     .background(Color.White.copy(alpha = 0.06f))
-                    .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                    .border(1.dp, GlassTopBorder, RoundedCornerShape(22.dp))
                     .padding(16.dp)
             ) {
                 Text("Top Tracks", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -740,7 +742,7 @@ internal fun WrappedScreen(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
                     .background(Color.White.copy(alpha = 0.06f))
-                    .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                    .border(1.dp, GlassTopBorder, RoundedCornerShape(22.dp))
                     .padding(16.dp)
             ) {
                 Text("Top Artists", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -816,7 +818,7 @@ private fun WrappedKpiCard(
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
             .background(Color.White.copy(alpha = 0.07f))
-            .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+            .border(1.dp, GlassTopBorder, RoundedCornerShape(22.dp))
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
