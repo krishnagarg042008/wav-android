@@ -1472,7 +1472,7 @@ private fun SearchTabContent(
 
             results.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No songs found for "$query"", color = Color.White.copy(alpha = 0.5f), fontSize = 13.sp)
+                    Text("No songs found for '$query'", color = Color.White.copy(alpha = 0.5f), fontSize = 13.sp)
                 }
             }
 
