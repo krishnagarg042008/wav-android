@@ -15,8 +15,12 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.wav.android.data.AppTab
 import com.wav.android.data.HomeShelf
+import com.wav.android.data.LocalStore
 import com.wav.android.data.ParsedLyrics
 import com.wav.android.data.Track
+import com.wav.android.data.TrackStat
+import com.wav.android.data.UserPlaylist
+import com.wav.android.data.WrappedData
 import com.wav.android.data.YtMusicRepository
 import com.wav.android.playback.MediaSessionSnapshot
 import com.wav.android.playback.PlaybackBridge
@@ -31,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -62,6 +67,10 @@ data class PlayerUiState(
     val accentSecondary: Int = 0xFF1D233B.toInt(),
     val accentTertiary: Int = 0xFF2B1B3D.toInt(),
     val recentTracks: List<Track> = emptyList(),
+    val likedTracks: List<Track> = emptyList(),
+    val playlists: List<UserPlaylist> = emptyList(),
+    val wrapped: WrappedData = WrappedData(),
+    val playlistPickerTrack: Track? = null,
     val statusBanner: String? = null
 ) {
     val currentTrack: Track?
@@ -70,7 +79,14 @@ data class PlayerUiState(
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(PlayerUiState(recentTracks = loadRecentTracks()))
+    private val _uiState = MutableStateFlow(
+        PlayerUiState(
+            recentTracks = loadRecentTracks(),
+            likedTracks = LocalStore.loadLiked(application),
+            playlists = LocalStore.loadPlaylists(application),
+            wrapped = LocalStore.loadWrapped(application)
+        )
+    )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     private var controller: MediaController? = null
@@ -93,6 +109,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         YtWebViewEngine.eventListener = { ev -> handleYtEvent(ev) }
         connectMediaSessionService()
         loadHome()
+        startWrappedTicker()
     }
 
     private fun connectMediaSessionService() {
@@ -102,6 +119,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             controller = runCatching {
                 MediaController.Builder(app, token).buildAsync().await()
             }.getOrNull()
+        }
+    }
+
+    private fun startWrappedTicker() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(5_000L)
+                val s = _uiState.value
+                val cur = s.currentTrack
+                if (cur != null && s.isPlaying && !s.isBuffering) {
+                    recordWrappedTick(cur, deltaSec = 5L, isNewPlay = false)
+                }
+            }
+        }
+    }
+
+    private fun recordWrappedTick(track: Track, deltaSec: Long, isNewPlay: Boolean) {
+        val nextWrapped = LocalStore.recordListeningTick(_uiState.value.wrapped, track, deltaSec, isNewPlay)
+        _uiState.update { it.copy(wrapped = nextWrapped) }
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.saveWrapped(getApplication(), nextWrapped)
         }
     }
 
@@ -227,6 +265,118 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(lyricsOffsetMs = 0L) }
     }
 
+    // ---- Liked Songs & Playlists ----
+
+    fun toggleLike(track: Track) {
+        val current = _uiState.value.likedTracks
+        val exists = current.any { it.id == track.id }
+        val updated = if (exists) {
+            current.filterNot { it.id == track.id }
+        } else {
+            listOf(track) + current
+        }
+        _uiState.update { it.copy(likedTracks = updated) }
+        showBanner(if (exists) "Removed from Liked Songs" else "Added to Liked Songs")
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.saveLiked(getApplication(), updated)
+        }
+    }
+
+    fun openPlaylistPicker(track: Track) {
+        _uiState.update { it.copy(playlistPickerTrack = track) }
+    }
+
+    fun closePlaylistPicker() {
+        _uiState.update { it.copy(playlistPickerTrack = null) }
+    }
+
+    fun createPlaylist(rawName: String, initialTrack: Track? = null) {
+        val name = rawName.trim()
+        if (name.isEmpty()) return
+        val newPl = UserPlaylist(
+            id = LocalStore.newPlaylistId(),
+            name = name,
+            createdAt = System.currentTimeMillis(),
+            tracks = if (initialTrack != null) listOf(initialTrack) else emptyList()
+        )
+        val updated = listOf(newPl) + _uiState.value.playlists
+        _uiState.update { it.copy(playlists = updated) }
+        showBanner(
+            if (initialTrack != null) "Added to \"$name\"" else "Created \"$name\""
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.savePlaylists(getApplication(), updated)
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        val removed = _uiState.value.playlists.firstOrNull { it.id == playlistId }
+        val updated = _uiState.value.playlists.filterNot { it.id == playlistId }
+        _uiState.update { it.copy(playlists = updated) }
+        if (removed != null) showBanner("Deleted \"${removed.name}\"")
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.savePlaylists(getApplication(), updated)
+        }
+    }
+
+    fun toggleTrackInPlaylist(playlistId: String, track: Track) {
+        var added = false
+        var plName = ""
+        val updated = _uiState.value.playlists.map { pl ->
+            if (pl.id != playlistId) pl
+            else {
+                plName = pl.name
+                val exists = pl.tracks.any { it.id == track.id }
+                if (exists) {
+                    added = false
+                    pl.copy(tracks = pl.tracks.filterNot { it.id == track.id })
+                } else {
+                    added = true
+                    pl.copy(tracks = pl.tracks + track)
+                }
+            }
+        }
+        _uiState.update { it.copy(playlists = updated) }
+        if (plName.isNotBlank()) {
+            showBanner(if (added) "Added to \"$plName\"" else "Removed from \"$plName\"")
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.savePlaylists(getApplication(), updated)
+        }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        val updated = _uiState.value.playlists.map { pl ->
+            if (pl.id != playlistId) pl
+            else pl.copy(tracks = pl.tracks.filterNot { it.id == trackId })
+        }
+        _uiState.update { it.copy(playlists = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.savePlaylists(getApplication(), updated)
+        }
+    }
+
+    fun resetWrappedStats() {
+        _uiState.update { it.copy(wrapped = WrappedData()) }
+        showBanner("Wrapped stats cleared")
+        viewModelScope.launch(Dispatchers.IO) {
+            LocalStore.resetWrapped(getApplication())
+        }
+    }
+
+    fun replayTrackStat(stat: TrackStat) {
+        playTrackWithRadio(
+            Track(
+                id = stat.id,
+                title = stat.title,
+                artist = stat.artist,
+                thumbnailUrl = stat.thumbnailUrl
+            )
+        )
+    }
+
+    // ---- Feed & Search ----
+
     fun loadHome() {
         viewModelScope.launch {
             _uiState.update { it.copy(loadingHome = true) }
@@ -249,6 +399,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(searchResults = results, loadingSearch = false) }
         }
     }
+
+    // ---- Playback ----
 
     fun playTrackWithRadio(track: Track) {
         consecutiveErrors = 0
@@ -275,17 +427,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun playFromList(tracks: List<Track>, index: Int) {
-        val target = tracks.getOrNull(index) ?: return
+    fun playFromList(tracks: List<Track>, index: Int, shuffled: Boolean = false) {
+        if (tracks.isEmpty()) return
+        val finalQueue = if (shuffled) tracks.shuffled() else tracks
+        val safeIdx = if (shuffled) 0 else index.coerceIn(0, finalQueue.lastIndex)
+        val target = finalQueue[safeIdx]
         consecutiveErrors = 0
         _uiState.update {
             it.copy(
-                queue = tracks,
-                currentIndex = index,
-                playerExpanded = true
+                queue = finalQueue,
+                currentIndex = safeIdx,
+                shuffleEnabled = shuffled,
+                playerExpanded = true,
+                showLyrics = false,
+                showQueue = false
             )
         }
-        startTrackAtIndex(index, target)
+        startTrackAtIndex(safeIdx, target)
     }
 
     fun jumpToQueueIndex(index: Int) {
@@ -307,6 +465,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun startTrackAtIndex(index: Int, track: Track) {
         errSkipJob?.cancel()
         saveRecentTrack(track)
+        recordWrappedTick(track, deltaSec = 0L, isNewPlay = true)
         extractPalette(track.thumbnailUrl)
 
         val expectedSec = parseDurationTextSec(track.durationText)
@@ -459,7 +618,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         bannerJob?.cancel()
         _uiState.update { it.copy(statusBanner = msg) }
         bannerJob = viewModelScope.launch {
-            delay(3800)
+            delay(3200)
             _uiState.update { it.copy(statusBanner = null) }
         }
     }

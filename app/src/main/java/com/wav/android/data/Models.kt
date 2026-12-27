@@ -14,6 +14,36 @@ data class HomeShelf(
     val tracks: List<Track>
 )
 
+data class UserPlaylist(
+    val id: String,
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val tracks: List<Track> = emptyList()
+)
+
+data class TrackStat(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val thumbnailUrl: String = "",
+    val seconds: Long = 0L,
+    val plays: Int = 0,
+    val lastPlayed: Long = 0L
+)
+
+data class WrappedPeriodBucket(
+    val totalSeconds: Long = 0L,
+    val hours: List<Int> = List(24) { 0 },
+    val tracks: Map<String, TrackStat> = emptyMap()
+)
+
+data class WrappedData(
+    val allTime: WrappedPeriodBucket = WrappedPeriodBucket(),
+    val daily: Map<String, WrappedPeriodBucket> = emptyMap(),
+    val monthly: Map<String, WrappedPeriodBucket> = emptyMap(),
+    val yearly: Map<String, WrappedPeriodBucket> = emptyMap()
+)
+
 data class LyricWord(
     val startMs: Long,
     val endMs: Long,
@@ -35,5 +65,5 @@ data class ParsedLyrics(
 )
 
 enum class AppTab {
-    HOME, SEARCH, LIBRARY
+    HOME, SEARCH, LIBRARY, WRAPPED
 }

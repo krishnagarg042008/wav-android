@@ -29,7 +29,6 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
@@ -71,15 +70,18 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
@@ -144,15 +146,16 @@ import com.wav.android.viewmodel.PlayerViewModel
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-private val ObsidianBg = Color(0xFF07070B)
-private val GlassCard = Color(0x16FFFFFF)
-private val GlassBorder = Color(0x24FFFFFF)
-private val EmeraldGlow = Color(0xFF6EE7B7)
+internal val ObsidianBg = Color(0xFF07070B)
+internal val GlassCard = Color(0x16FFFFFF)
+internal val GlassBorder = Color(0x24FFFFFF)
+internal val EmeraldGlow = Color(0xFF6EE7B7)
+private val HeartRed = Color(0xFFFB7185)
 
 private enum class PlayerStage { SONG, LYRICS, QUEUE }
 
 @Composable
-private fun Modifier.tactileClick(
+internal fun Modifier.tactileClick(
     enabled: Boolean = true,
     pressedScale: Float = 0.95f,
     haptic: Boolean = true,
@@ -258,7 +261,9 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
         label = "tertiaryColor"
     )
 
-    // Passed as State<Long> — NEVER read .value here so WavRootScreen never recomposes at 60fps
+    val likedIds = remember(state.likedTracks) { state.likedTracks.mapTo(HashSet()) { it.id } }
+
+    // Passed as State<Long> so root never recomposes at 60fps
     val smoothPositionState = rememberSmoothPositionState(
         trackId = state.currentTrack?.id.orEmpty(),
         positionMs = state.positionMs,
@@ -283,13 +288,12 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
             .fillMaxSize()
             .background(ObsidianBg)
     ) {
-        // Real 320x200dp YouTube watch engine hidden cleanly behind an opaque full-screen shield
+        // Real 320x200dp YouTube watch engine hidden cleanly behind opaque shield
         AndroidView(
             factory = { ctx -> YtWebViewEngine.getOrCreateWebView(ctx.applicationContext) },
             modifier = Modifier.size(width = 320.dp, height = 200.dp)
         )
 
-        // Opaque full-screen shield (prevents WebView from ever peeking out during transitions)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -358,16 +362,15 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                     ) {
                         AnimatedContent(
                             targetState = state.activeTab,
-                            transitionSpec = {
-                                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
-                            },
+                            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
                             label = "tabBadge"
                         ) { tab ->
                             Text(
                                 text = when (tab) {
                                     AppTab.HOME -> "For You"
                                     AppTab.SEARCH -> "YT Music"
-                                    AppTab.LIBRARY -> "Recent"
+                                    AppTab.LIBRARY -> "Library"
+                                    AppTab.WRAPPED -> "Wrapped"
                                 },
                                 color = Color.White.copy(alpha = 0.74f),
                                 fontSize = 11.sp,
@@ -377,7 +380,7 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                     }
                 }
 
-                // Clean Directional Tab Switcher
+                // Smooth Directional Tab Switcher
                 Box(modifier = Modifier.weight(1f)) {
                     AnimatedContent(
                         targetState = state.activeTab,
@@ -406,15 +409,30 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                                 loading = state.loadingSearch,
                                 currentTrackId = state.currentTrack?.id,
                                 isPlaying = state.isPlaying,
+                                likedIds = likedIds,
                                 onQueryChange = { viewModel.onSearchQueryChanged(it) },
                                 onSearch = { viewModel.performSearch() },
-                                onTrackClick = { viewModel.playTrackWithRadio(it) }
+                                onTrackClick = { viewModel.playTrackWithRadio(it) },
+                                onToggleLike = { viewModel.toggleLike(it) },
+                                onAddToPlaylist = { viewModel.openPlaylistPicker(it) }
                             )
-                            AppTab.LIBRARY -> LibraryTabContent(
+                            AppTab.LIBRARY -> LibraryHubScreen(
+                                likedTracks = state.likedTracks,
+                                playlists = state.playlists,
                                 recentTracks = state.recentTracks,
                                 currentTrackId = state.currentTrack?.id,
                                 isPlaying = state.isPlaying,
-                                onTrackClick = { idx -> viewModel.playFromList(state.recentTracks, idx) }
+                                onPlayList = { list, idx, shuf -> viewModel.playFromList(list, idx, shuf) },
+                                onCreatePlaylist = { viewModel.createPlaylist(it) },
+                                onDeletePlaylist = { viewModel.deletePlaylist(it) },
+                                onRemoveFromPlaylist = { plId, tId -> viewModel.removeTrackFromPlaylist(plId, tId) },
+                                onToggleLike = { viewModel.toggleLike(it) },
+                                onOpenPlaylistPicker = { viewModel.openPlaylistPicker(it) }
+                            )
+                            AppTab.WRAPPED -> WrappedScreen(
+                                data = state.wrapped,
+                                onReplayTrack = { viewModel.replayTrackStat(it) },
+                                onReset = { viewModel.resetWrappedStats() }
                             )
                         }
                     }
@@ -444,7 +462,7 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                     }
                 }
 
-                // Floating Glass Bottom Navigation Dock
+                // Floating Glass Bottom Navigation Dock (4 Tabs)
                 WavBottomDock(
                     activeTab = state.activeTab,
                     onSelect = { viewModel.setTab(it) }
@@ -466,6 +484,7 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
         ) {
             NowPlayingSheet(
                 state = state,
+                isLiked = state.currentTrack?.id?.let { it in likedIds } == true,
                 positionState = smoothPositionState,
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
@@ -477,10 +496,23 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                 onSeek = { viewModel.seekTo(it) },
                 onToggleShuffle = { viewModel.toggleShuffle() },
                 onCycleRepeat = { viewModel.cycleRepeatMode() },
+                onToggleLike = { state.currentTrack?.let { viewModel.toggleLike(it) } },
+                onOpenPlaylistPicker = { state.currentTrack?.let { viewModel.openPlaylistPicker(it) } },
                 onSelectStage = { lyrics, queue -> viewModel.setSheetStage(lyrics, queue) },
                 onJumpQueue = { viewModel.jumpToQueueIndex(it) },
                 onNudgeLyricsOffset = { viewModel.nudgeLyricsOffset(it) },
                 onResetLyricsOffset = { viewModel.resetLyricsOffset() }
+            )
+        }
+
+        // Add-to-Playlist Modal Dialog
+        state.playlistPickerTrack?.let { pickerTrack ->
+            AddToPlaylistDialog(
+                track = pickerTrack,
+                playlists = state.playlists,
+                onDismiss = { viewModel.closePlaylistPicker() },
+                onTogglePlaylist = { plId -> viewModel.toggleTrackInPlaylist(plId, pickerTrack) },
+                onCreateAndAdd = { name -> viewModel.createPlaylist(name, initialTrack = pickerTrack) }
             )
         }
 
@@ -743,9 +775,12 @@ private fun SearchTabContent(
     loading: Boolean,
     currentTrackId: String?,
     isPlaying: Boolean,
+    likedIds: Set<String>,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
-    onTrackClick: (Track) -> Unit
+    onTrackClick: (Track) -> Unit,
+    onToggleLike: (Track) -> Unit,
+    onAddToPlaylist: (Track) -> Unit
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
 
@@ -821,6 +856,9 @@ private fun SearchTabContent(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = track.id in likedIds,
+                            onToggleLike = { onToggleLike(track) },
+                            onAddToPlaylist = { onAddToPlaylist(track) },
                             onClick = { onTrackClick(track) }
                         )
                     }
@@ -831,63 +869,13 @@ private fun SearchTabContent(
 }
 
 @Composable
-private fun LibraryTabContent(
-    recentTracks: List<Track>,
-    currentTrackId: String?,
-    isPlaying: Boolean,
-    onTrackClick: (Int) -> Unit
-) {
-    if (recentTracks.isEmpty()) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    imageVector = Icons.Rounded.MusicNote,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.3f),
-                    modifier = Modifier.size(44.dp)
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "Recently played songs will appear here",
-                    color = Color.White.copy(alpha = 0.55f),
-                    fontSize = 13.sp
-                )
-            }
-        }
-        return
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp)
-    ) {
-        item {
-            Text(
-                text = "Recently Played",
-                color = Color.White,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.4).sp,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
-            )
-        }
-        itemsIndexed(recentTracks, key = { _, t -> t.id }) { idx, track ->
-            TrackRowItem(
-                track = track,
-                isCurrent = track.id == currentTrackId,
-                isPlaying = isPlaying && track.id == currentTrackId,
-                onClick = { onTrackClick(idx) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun TrackRowItem(
+internal fun TrackRowItem(
     track: Track,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
+    isLiked: Boolean = false,
+    onToggleLike: (() -> Unit)? = null,
+    onAddToPlaylist: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     Row(
@@ -933,8 +921,8 @@ private fun TrackRowItem(
             )
         }
         if (isPlaying) {
-            LiveMiniBars(color = EmeraldGlow, modifier = Modifier.padding(horizontal = 8.dp))
-        } else if (track.durationText.isNotBlank()) {
+            LiveMiniBars(color = EmeraldGlow, modifier = Modifier.padding(horizontal = 6.dp))
+        } else if (track.durationText.isNotBlank() && onToggleLike == null && onAddToPlaylist == null) {
             Text(
                 text = track.durationText,
                 color = Color.White.copy(alpha = 0.45f),
@@ -942,11 +930,45 @@ private fun TrackRowItem(
                 modifier = Modifier.padding(start = 8.dp, end = 4.dp)
             )
         }
+
+        if (onToggleLike != null) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .tactileClick(pressedScale = 0.84f) { onToggleLike() }
+                    .clip(CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = "Like",
+                    tint = if (isLiked) HeartRed else Color.White.copy(alpha = 0.45f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        if (onAddToPlaylist != null) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .tactileClick(pressedScale = 0.84f) { onAddToPlaylist() }
+                    .clip(CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlaylistAdd,
+                    contentDescription = "Add to Playlist",
+                    tint = Color.White.copy(alpha = 0.58f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun LiveMiniBars(color: Color, modifier: Modifier = Modifier) {
+internal fun LiveMiniBars(color: Color, modifier: Modifier = Modifier) {
     val inf = rememberInfiniteTransition(label = "eq")
     val b1 by inf.animateFloat(
         initialValue = 0.25f, targetValue = 1f,
@@ -1136,18 +1158,19 @@ private fun WavBottomDock(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 8.dp)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
             .clip(RoundedCornerShape(26.dp))
             .background(Color(0xD911111A))
             .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(26.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically
     ) {
         val items = listOf(
             Triple(AppTab.HOME, "Home", Icons.Rounded.Home),
             Triple(AppTab.SEARCH, "Search", Icons.Rounded.Search),
-            Triple(AppTab.LIBRARY, "Library", Icons.Rounded.LibraryMusic)
+            Triple(AppTab.LIBRARY, "Library", Icons.Rounded.LibraryMusic),
+            Triple(AppTab.WRAPPED, "Wrapped", Icons.Rounded.BarChart)
         )
         items.forEach { (tab, label, icon) ->
             val selected = activeTab == tab
@@ -1168,9 +1191,9 @@ private fun WavBottomDock(
                     .clip(RoundedCornerShape(20.dp))
                     .background(pillBg)
                     .animateContentSize(animationSpec = tween(220, easing = FastOutSlowInEasing))
-                    .padding(horizontal = 18.dp, vertical = 9.dp),
+                    .padding(horizontal = 13.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
                     imageVector = icon,
@@ -1186,7 +1209,7 @@ private fun WavBottomDock(
                     Text(
                         text = label,
                         color = Color.White,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
@@ -1199,6 +1222,7 @@ private fun WavBottomDock(
 @Composable
 private fun NowPlayingSheet(
     state: PlayerUiState,
+    isLiked: Boolean,
     positionState: State<Long>,
     primaryColor: Color,
     secondaryColor: Color,
@@ -1210,6 +1234,8 @@ private fun NowPlayingSheet(
     onSeek: (Long) -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
+    onToggleLike: () -> Unit,
+    onOpenPlaylistPicker: () -> Unit,
     onSelectStage: (lyrics: Boolean, queue: Boolean) -> Unit,
     onJumpQueue: (Int) -> Unit,
     onNudgeLyricsOffset: (Long) -> Unit,
@@ -1263,9 +1289,7 @@ private fun NowPlayingSheet(
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { sheetHeightPx = it.height.toFloat().coerceAtLeast(800f) }
-            .graphicsLayer {
-                translationY = sheetDragY.value
-            }
+            .graphicsLayer { translationY = sheetDragY.value }
             .background(ObsidianBg)
             .background(
                 Brush.verticalGradient(
@@ -1283,7 +1307,7 @@ private fun NowPlayingSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 8.dp)
         ) {
-            // Draggable Top Header (pull down cleanly to dismiss)
+            // Draggable Top Header
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1389,8 +1413,19 @@ private fun NowPlayingSheet(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (state.isPlaying) {
-                            LiveMiniBars(color = Color.White, modifier = Modifier.padding(end = 6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .tactileClick(pressedScale = 0.82f) { onToggleLike() }
+                                .clip(CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                contentDescription = "Like",
+                                tint = if (isLiked) HeartRed else Color.White.copy(alpha = 0.72f),
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
                 }
@@ -1426,7 +1461,6 @@ private fun NowPlayingSheet(
                         )
                         PlayerStage.QUEUE -> QueueStage(state = state, onJump = onJumpQueue)
                         PlayerStage.SONG -> {
-                            // Dedicated horizontal swipe on artwork for Next / Prev (conflict-free)
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -1494,29 +1528,29 @@ private fun NowPlayingSheet(
                 }
             }
 
-            // Full Track Title & Artist
+            // Full Track Title + Artist + Like & Playlist+ Actions
             AnimatedVisibility(
                 visible = !inSideStage,
                 enter = fadeIn(tween(200)) + expandVertically(tween(200)),
                 exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
             ) {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 14.dp)
+                        .padding(bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     AnimatedContent(
                         targetState = track,
-                        transitionSpec = {
-                            fadeIn(tween(220)) togetherWith fadeOut(tween(150))
-                        },
+                        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) },
+                        modifier = Modifier.weight(1f),
                         label = "titleMorph"
                     ) { t ->
                         Column {
                             Text(
                                 text = t.title,
                                 color = Color.White,
-                                fontSize = 24.sp,
+                                fontSize = 23.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = (-0.5).sp,
                                 maxLines = 1,
@@ -1533,10 +1567,52 @@ private fun NowPlayingSheet(
                             )
                         }
                     }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .tactileClick(pressedScale = 0.80f) { onToggleLike() }
+                            .clip(CircleShape)
+                            .background(if (isLiked) HeartRed.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.08f))
+                            .border(
+                                1.dp,
+                                if (isLiked) HeartRed.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.12f),
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Like",
+                            tint = if (isLiked) HeartRed else Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .tactileClick(pressedScale = 0.84f) { onOpenPlaylistPicker() }
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlaylistAdd,
+                            contentDescription = "Add to Playlist",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 
-            // Scoped Smooth Pill Seekbar (only this leaf reads positionState.value)
+            // Scoped Smooth Pill Seekbar
             WavSeekBar(
                 positionState = positionState,
                 durationMs = state.durationMs,
@@ -1875,7 +1951,6 @@ private fun LyricsStage(
         return
     }
 
-    // derivedStateOf ensures LyricsStage ONLY recomposes when the active line index changes
     val activeIdx by remember(lyrics, state.lyricsOffsetMs) {
         derivedStateOf {
             if (!lyrics.isSynced) -1
@@ -2046,7 +2121,6 @@ private fun KineticLyricRow(
             .padding(vertical = 2.dp)
     ) {
         if (isSynced && isActive && line.words.isNotEmpty()) {
-            // ONLY the single active lyric row reads positionState.value — zero layout shift, safe for Hindi/Punjabi/English
             val effMs = positionState.value + lyricsOffsetMs
             val styled = buildAnnotatedString {
                 line.words.forEachIndexed { idx, w ->
@@ -2067,7 +2141,6 @@ private fun KineticLyricRow(
                 lineHeight = 31.sp
             )
         } else {
-            // Identical fontSize & lineHeight guarantees zero LazyColumn layout jump during scroll
             Text(
                 text = line.text,
                 color = Color.White,
