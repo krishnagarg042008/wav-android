@@ -71,7 +71,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.viewinterop.AndroidView
+import com.wav.android.playback.YtWebViewEngine
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -124,6 +127,14 @@ fun WavRootScreen(viewModel: PlayerViewModel) {
                 )
             )
     ) {
+        // Hidden 1dp YT IFrame engine host (attached to real window, survives screen-off via BackgroundWebView)
+        AndroidView(
+            factory = { ctx -> YtWebViewEngine.getOrCreateWebView(ctx.applicationContext) },
+            modifier = Modifier
+                .size(1.dp)
+                .alpha(0.01f)
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()

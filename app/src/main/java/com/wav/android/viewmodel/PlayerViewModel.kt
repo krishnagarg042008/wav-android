@@ -4,15 +4,8 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.drawable.BitmapDrawable
-import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.palette.graphics.Palette
@@ -22,11 +15,13 @@ import coil.request.SuccessResult
 import com.wav.android.data.AppTab
 import com.wav.android.data.HomeShelf
 import com.wav.android.data.ParsedLyrics
-import com.wav.android.data.StreamResult
 import com.wav.android.data.Track
 import com.wav.android.data.YtMusicRepository
+import com.wav.android.playback.MediaSessionSnapshot
 import com.wav.android.playback.PlaybackBridge
 import com.wav.android.playback.WavPlaybackService
+import com.wav.android.playback.YtEngineEvent
+import com.wav.android.playback.YtWebViewEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -35,12 +30,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 
 data class PlayerUiState(
     val activeTab: AppTab = AppTab.HOME,
@@ -77,113 +70,124 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     private var controller: MediaController? = null
-    private var loadTrackJob: Job? = null
     private var searchJob: Job? = null
     private var bannerJob: Job? = null
-    private var activeClientLabel: String = ""
-    private var activeSourceTag: String = ""
-    private val failedClientsForCurrentTrack = mutableSetOf<String>()
-    private val streamCache = ConcurrentHashMap<String, Pair<StreamResult, Long>>()
+    private var errSkipJob: Job? = null
+    private var consecutiveErrors = 0
+    private var lastAdvanceAtMs = 0L
+    private var lastSessionSyncMs = 0L
     private val imageLoader = ImageLoader(application)
 
     init {
-        PlaybackBridge.onNextRequested = { viewModelScope.launch { playNext(manual = true) } }
-        PlaybackBridge.onPrevRequested = { viewModelScope.launch { playPrevious() } }
-        connectMediaController()
+        PlaybackBridge.onPlayPauseRequested = { shouldPlay ->
+            if (shouldPlay) YtWebViewEngine.play() else YtWebViewEngine.pause()
+        }
+        PlaybackBridge.onNextRequested = { playNext(manual = true) }
+        PlaybackBridge.onPrevRequested = { playPrevious() }
+        PlaybackBridge.onSeekRequested = { ms -> seekTo(ms) }
+
+        YtWebViewEngine.eventListener = { ev -> handleYtEvent(ev) }
+        connectMediaSessionService()
         loadHome()
-        startPositionTicker()
     }
 
-    private fun connectMediaController() {
+    private fun connectMediaSessionService() {
         viewModelScope.launch {
             val app = getApplication<Application>()
             val token = SessionToken(app, ComponentName(app, WavPlaybackService::class.java))
-            val ctrl = runCatching {
+            controller = runCatching {
                 MediaController.Builder(app, token).buildAsync().await()
-            }.getOrNull() ?: return@launch
-
-            controller = ctrl
-            ctrl.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    _uiState.update { it.copy(isPlaying = isPlaying) }
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    when (playbackState) {
-                        Player.STATE_BUFFERING -> _uiState.update { it.copy(isBuffering = true) }
-                        Player.STATE_READY -> {
-                            _uiState.update {
-                                it.copy(
-                                    isBuffering = false,
-                                    durationMs = ctrl.duration.coerceAtLeast(0L)
-                                )
-                            }
-                        }
-                        Player.STATE_ENDED -> {
-                            _uiState.update { it.copy(isBuffering = false) }
-                            handleTrackEnded()
-                        }
-                        else -> _uiState.update { it.copy(isBuffering = false) }
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    val state = _uiState.value
-                    val cur = state.currentTrack
-                    if (cur != null) streamCache.remove(cur.id)
-
-                    val cause = error.cause
-                    val codeLabel = if (cause is HttpDataSource.InvalidResponseCodeException) {
-                        "HTTP ${cause.responseCode}"
-                    } else {
-                        error.errorCodeName
-                    }
-
-                    // Failover to next client on the SAME track before giving up
-                    if (activeClientLabel.isNotBlank()) {
-                        failedClientsForCurrentTrack.add(activeClientLabel)
-                    }
-
-                    if (cur != null && failedClientsForCurrentTrack.size < 4) {
-                        _uiState.update { it.copy(isBuffering = true, isPlaying = false) }
-                        showBanner("$activeSourceTag ($codeLabel) — trying alternate stream...")
-                        loadStreamIntoPlayer(cur, excludeLabels = failedClientsForCurrentTrack.toSet())
-                    } else {
-                        _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
-                        val tag = activeSourceTag.ifBlank { "stream" }
-                        showBanner("Playback failed ($codeLabel · $tag) — tap Play to retry")
-                    }
-                }
-            })
+            }.getOrNull()
         }
     }
 
-    private fun startPositionTicker() {
-        viewModelScope.launch {
-            var preloadedForId: String? = null
-            while (isActive) {
-                val ctrl = controller
-                if (ctrl != null && ctrl.isPlaying) {
-                    val pos = ctrl.currentPosition.coerceAtLeast(0L)
-                    val dur = ctrl.duration.coerceAtLeast(0L)
-                    _uiState.update { it.copy(positionMs = pos, durationMs = if (dur > 0) dur else it.durationMs) }
-
-                    if (dur > 20_000L && dur - pos in 1_000L..12_000L) {
-                        val state = _uiState.value
-                        val curId = state.currentTrack?.id
-                        if (curId != null && preloadedForId != curId) {
-                            preloadedForId = curId
-                            val nextIdx = resolveNextIndex(state, manual = false)
-                            val nextTrack = state.queue.getOrNull(nextIdx)
-                            if (nextTrack != null) {
-                                launch { getOrResolveStream(nextTrack.id) }
-                            }
+    private fun handleYtEvent(ev: YtEngineEvent) {
+        when (ev) {
+            is YtEngineEvent.Ready -> {
+                _uiState.value.currentTrack?.let { cur ->
+                    if (_uiState.value.isBuffering) {
+                        YtWebViewEngine.load(cur.id)
+                    }
+                }
+            }
+            is YtEngineEvent.ApiError -> {
+                _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
+                showBanner("YouTube player offline — check internet & tap Play")
+                publishSessionNow()
+            }
+            is YtEngineEvent.State -> {
+                when (ev.code) {
+                    1 -> { // PLAYING
+                        errSkipJob?.cancel()
+                        consecutiveErrors = 0
+                        _uiState.update { it.copy(isBuffering = false, isPlaying = true) }
+                        publishSessionNow()
+                    }
+                    3 -> { // BUFFERING
+                        _uiState.update { it.copy(isBuffering = true) }
+                        publishSessionNow()
+                    }
+                    2 -> { // PAUSED
+                        _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
+                        publishSessionNow()
+                    }
+                    0 -> { // ENDED
+                        _uiState.update { it.copy(isBuffering = false) }
+                        val now = System.currentTimeMillis()
+                        if (now - lastAdvanceAtMs > 1500L) {
+                            lastAdvanceAtMs = now
+                            handleTrackEnded()
                         }
                     }
                 }
-                delay(400)
+            }
+            is YtEngineEvent.Progress -> {
+                _uiState.update {
+                    it.copy(
+                        positionMs = ev.positionMs,
+                        durationMs = if (ev.durationMs > 0L) ev.durationMs else it.durationMs
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastSessionSyncMs >= 4000L) {
+                    lastSessionSyncMs = now
+                    publishSessionNow()
+                }
+            }
+            is YtEngineEvent.Error -> {
+                consecutiveErrors += 1
+                _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
+                publishSessionNow()
+                errSkipJob?.cancel()
+                if (consecutiveErrors >= 3) {
+                    showBanner("Track restricted (YT ${ev.code}) — try another version")
+                } else {
+                    showBanner("Track restricted (YT ${ev.code}) — skipping to next...")
+                    errSkipJob = viewModelScope.launch {
+                        delay(900)
+                        playNext(manual = false)
+                    }
+                }
             }
         }
+    }
+
+    private fun publishSessionNow() {
+        val s = _uiState.value
+        val cur = s.currentTrack
+        PlaybackBridge.publishSession(
+            MediaSessionSnapshot(
+                trackId = cur?.id.orEmpty(),
+                title = cur?.title.orEmpty(),
+                artist = cur?.artist.orEmpty(),
+                album = cur?.album.orEmpty(),
+                artworkUrl = cur?.thumbnailUrl.orEmpty(),
+                isPlaying = s.isPlaying,
+                isBuffering = s.isBuffering,
+                positionMs = s.positionMs,
+                durationMs = s.durationMs
+            )
+        )
     }
 
     fun setTab(tab: AppTab) {
@@ -232,6 +236,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playTrackWithRadio(track: Track) {
+        consecutiveErrors = 0
         _uiState.update {
             it.copy(
                 queue = listOf(track),
@@ -257,6 +262,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun playFromList(tracks: List<Track>, index: Int) {
         val target = tracks.getOrNull(index) ?: return
+        consecutiveErrors = 0
         _uiState.update {
             it.copy(
                 queue = tracks,
@@ -269,14 +275,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun jumpToQueueIndex(index: Int) {
         val target = _uiState.value.queue.getOrNull(index) ?: return
+        consecutiveErrors = 0
         _uiState.update { it.copy(currentIndex = index) }
         startTrackAtIndex(index, target)
     }
 
     private fun startTrackAtIndex(index: Int, track: Track) {
-        failedClientsForCurrentTrack.clear()
-        activeClientLabel = ""
-        activeSourceTag = ""
+        errSkipJob?.cancel()
         saveRecentTrack(track)
         extractPalette(track.thumbnailUrl)
 
@@ -290,6 +295,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 loadingLyrics = true
             )
         }
+        publishSessionNow()
+
+        YtWebViewEngine.load(track.id)
 
         viewModelScope.launch {
             val lyr = YtMusicRepository.fetchLyrics(track.title, track.artist)
@@ -297,96 +305,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(lyrics = lyr, loadingLyrics = false) }
             }
         }
-
-        loadStreamIntoPlayer(track, excludeLabels = emptySet())
-    }
-
-    private fun loadStreamIntoPlayer(track: Track, excludeLabels: Set<String>) {
-        loadTrackJob?.cancel()
-        loadTrackJob = viewModelScope.launch {
-            val stream = if (excludeLabels.isEmpty()) {
-                getOrResolveStream(track.id)
-            } else {
-                YtMusicRepository.resolveAudioStream(track.id, excludeLabels)
-            }
-
-            if (stream == null) {
-                _uiState.update { it.copy(isBuffering = false, isPlaying = false) }
-                val dbg = YtMusicRepository.lastResolveDebug.ifBlank { "blocked" }
-                showBanner("No stream ($dbg)")
-                return@launch
-            }
-
-            activeClientLabel = stream.clientLabel
-            activeSourceTag = stream.sourceClient
-            PlaybackBridge.currentUserAgent = stream.userAgent
-
-            val ctrl = controller
-            if (ctrl == null) {
-                showBanner("Audio service starting — tap Play")
-                _uiState.update { it.copy(isBuffering = false) }
-                return@launch
-            }
-
-            val metadata = MediaMetadata.Builder()
-                .setTitle(track.title)
-                .setArtist(track.artist)
-                .setAlbumTitle(track.album.ifBlank { "Wav" })
-                .apply {
-                    if (track.thumbnailUrl.isNotBlank()) {
-                        setArtworkUri(Uri.parse(track.thumbnailUrl))
-                    }
-                }
-                .build()
-
-            val mediaItemBuilder = MediaItem.Builder()
-                .setMediaId(track.id)
-                .setUri(stream.url)
-                .setMediaMetadata(metadata)
-
-            if (stream.isHls) {
-                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            }
-
-            ctrl.setMediaItem(mediaItemBuilder.build())
-            ctrl.prepare()
-            ctrl.play()
-            if (stream.durationMs > 0L) {
-                _uiState.update { it.copy(durationMs = stream.durationMs) }
-            }
-        }
-    }
-
-    private suspend fun getOrResolveStream(videoId: String): StreamResult? {
-        val now = System.currentTimeMillis()
-        val cached = streamCache[videoId]
-        if (cached != null && now - cached.second < 15 * 60 * 1000L) {
-            return cached.first
-        }
-        val resolved = YtMusicRepository.resolveAudioStream(videoId)
-        if (resolved != null) {
-            streamCache[videoId] = resolved to now
-        }
-        return resolved
     }
 
     fun togglePlayPause() {
-        val ctrl = controller ?: return
         val state = _uiState.value
-        val cur = state.currentTrack
-        if (ctrl.isPlaying) {
-            ctrl.pause()
-        } else if (cur != null && (ctrl.playbackState == Player.STATE_IDLE || ctrl.mediaItemCount == 0)) {
-            streamCache.remove(cur.id)
-            startTrackAtIndex(state.currentIndex, cur)
+        if (state.currentTrack == null) return
+        if (state.isPlaying) {
+            YtWebViewEngine.pause()
+            _uiState.update { it.copy(isPlaying = false) }
+            publishSessionNow()
         } else {
-            ctrl.play()
+            YtWebViewEngine.play()
         }
     }
 
     fun seekTo(ms: Long) {
-        controller?.seekTo(ms.coerceAtLeast(0L))
-        _uiState.update { it.copy(positionMs = ms.coerceAtLeast(0L)) }
+        val clamped = ms.coerceAtLeast(0L)
+        YtWebViewEngine.seekToMs(clamped)
+        _uiState.update { it.copy(positionMs = clamped) }
+        publishSessionNow()
     }
 
     fun toggleShuffle() {
@@ -398,6 +335,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playNext(manual: Boolean = true) {
+        if (manual) consecutiveErrors = 0
         val state = _uiState.value
         val nextIdx = resolveNextIndex(state, manual = manual)
         val nextTrack = state.queue.getOrNull(nextIdx) ?: return
@@ -405,6 +343,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playPrevious() {
+        consecutiveErrors = 0
         val state = _uiState.value
         if (state.positionMs > 4_000L) {
             seekTo(0L)
@@ -420,7 +359,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.repeatMode == 2) {
             seekTo(0L)
-            controller?.play()
+            YtWebViewEngine.play()
             return
         }
         val nextIdx = resolveNextIndex(state, manual = false)
@@ -429,6 +368,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             startTrackAtIndex(nextIdx, nextTrack)
         } else {
             _uiState.update { it.copy(isPlaying = false) }
+            publishSessionNow()
         }
     }
 
@@ -481,7 +421,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         bannerJob?.cancel()
         _uiState.update { it.copy(statusBanner = msg) }
         bannerJob = viewModelScope.launch {
-            delay(4200)
+            delay(3800)
             _uiState.update { it.copy(statusBanner = null) }
         }
     }
@@ -535,8 +475,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        YtWebViewEngine.eventListener = null
+        PlaybackBridge.onPlayPauseRequested = null
         PlaybackBridge.onNextRequested = null
         PlaybackBridge.onPrevRequested = null
+        PlaybackBridge.onSeekRequested = null
         controller?.release()
         controller = null
         super.onCleared()
